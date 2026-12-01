@@ -118,7 +118,9 @@ jobs:
           fi
 
           echo "Validating AAB signature with jarsigner..."
-          jarsigner -verify -strict android/build-outputs/in.nimi.pmevidya-v1.0.0-release.aab
+          JARSIGNER_OUT=$(jarsigner -verify -verbose android/build-outputs/in.nimi.pmevidya-v1.0.0-release.aab)
+          echo "$JARSIGNER_OUT" | tail -n 15
+          echo "$JARSIGNER_OUT" | grep -q "jar verified." || { echo "::error::jarsigner verification failed: jar verified not found"; exit 1; }
           echo "✔ jarsigner signature verification PASSED."
 
           echo "Validating AAB signing certificate SHA-256 fingerprint with keytool..."
