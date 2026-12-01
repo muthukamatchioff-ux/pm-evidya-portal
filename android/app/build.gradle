@@ -209,10 +209,6 @@ task generateShorcutsFile {
 
 preBuild.dependsOn(generateShorcutsFile)
 
-repositories {
-    
-}
-
 dependencies {
     implementation fileTree(include: ['*.jar'], dir: 'libs')
     

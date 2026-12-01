@@ -24,11 +24,15 @@ jobs:
         uses: actions/checkout@v4
 
       - name: Set up JDK 17
-        uses: actions/setup-java@v4
+        uses: actions/setup-java@v5
         with:
           distribution: 'temurin'
           java-version: '17'
-          cache: 'gradle'
+
+      - name: Setup Gradle & Dependency Cache
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          cache-read-only: false
 
       - name: Configure Preinstalled Android SDK & Licenses
         run: |
@@ -93,13 +97,39 @@ jobs:
           echo "✔ Keystore verified: SHA-256 fingerprint matches Digital Asset Links continuity (in.nimi.pmevidya)."
 
       - name: Build Signed Release App Bundle (AAB)
+        working-directory: android
         env:
           ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
           ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS || 'pmevidya' }}
           ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
         run: |
-          cd android
-          ./gradlew bundleRelease --stacktrace --no-daemon
+          MAX_ATTEMPTS=4
+          BACKOFF_SECONDS=15
+          ATTEMPT=1
+          BUILD_LOG="/tmp/gradle-build.log"
+
+          while [ "$ATTEMPT" -le "$MAX_ATTEMPTS" ]; do
+            echo "Gradle release build attempt $ATTEMPT of $MAX_ATTEMPTS..."
+            set +e
+            ./gradlew bundleRelease --max-workers=2 --build-cache --stacktrace --no-daemon 2>&1 | tee "$BUILD_LOG"
+            EXIT_CODE=${PIPESTATUS[0]}
+            set -e
+
+            if [ "$EXIT_CODE" -eq 0 ]; then
+              echo "✔ Gradle bundleRelease succeeded on attempt $ATTEMPT."
+              exit 0
+            fi
+
+            if [ "$ATTEMPT" -lt "$MAX_ATTEMPTS" ] && grep -qiE "status code 429|Too Many Requests|status code 50[0234]|Service Unavailable|Bad Gateway|Gateway Time-out" "$BUILD_LOG"; then
+              echo "::warning::Transient HTTP 429/5xx dependency error detected on attempt $ATTEMPT. Retrying in ${BACKOFF_SECONDS}s..."
+              sleep "$BACKOFF_SECONDS"
+              BACKOFF_SECONDS=$((BACKOFF_SECONDS * 2))
+              ATTEMPT=$((ATTEMPT + 1))
+            else
+              echo "::error::Gradle build failed with non-retryable error or exceeded max attempts ($MAX_ATTEMPTS)."
+              exit "$EXIT_CODE"
+            fi
+          done
 
       - name: Verify Signed AAB Artifact & Target API
         run: |
