@@ -137,6 +137,18 @@ jobs:
           fi
           echo "✔ No private signing keys or credentials embedded in bundle."
 
+          echo "Validating AAB bundle metadata and manifest with bundletool 1.18.3..."
+          curl -fsSL "https://github.com/google/bundletool/releases/download/1.18.3/bundletool-all-1.18.3.jar" -o /tmp/bundletool.jar
+          java -jar /tmp/bundletool.jar validate --bundle="android/build-outputs/in.nimi.pmevidya-v1.0.0-release.aab"
+          echo "✔ bundletool validate PASSED."
+
+          MANIFEST_XML=$(java -jar /tmp/bundletool.jar dump manifest --bundle="android/build-outputs/in.nimi.pmevidya-v1.0.0-release.aab")
+          echo "$MANIFEST_XML" | grep -q 'package="in.nimi.pmevidya"' || { echo "::error::Package ID mismatch in AAB manifest"; exit 1; }
+          echo "$MANIFEST_XML" | grep -q 'android:versionCode="1"' || { echo "::error::Version code mismatch in AAB manifest"; exit 1; }
+          echo "$MANIFEST_XML" | grep -q 'android:versionName="1.0.0"' || { echo "::error::Version name mismatch in AAB manifest"; exit 1; }
+          echo "$MANIFEST_XML" | grep -q 'android:targetSdkVersion="36"' || { echo "::error::Target SDK 36 missing in AAB manifest"; exit 1; }
+          echo "✔ bundletool manifest verified (package=in.nimi.pmevidya, versionCode=1, versionName=1.0.0, targetSdkVersion=36)."
+
           echo "=========================================================="
           echo "SUCCESS: Signed Android App Bundle (AAB) Verified"
           echo "Artifact Path: android/build-outputs/in.nimi.pmevidya-v1.0.0-release.aab"
