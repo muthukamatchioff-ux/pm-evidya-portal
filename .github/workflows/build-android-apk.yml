@@ -100,11 +100,13 @@ jobs:
           ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS || 'pmevidya' }}
         run: |
           KEYSTORE_FILE="/tmp/release.keystore"
+          KS_PASS_FILE="/tmp/ks.pass"
+          KEY_PASS_FILE="/tmp/key.pass"
           APKS_FILE="/tmp/pmevidya-universal.apks"
           EXTRACT_DIR="/tmp/apks-extracted"
 
           cleanup() {
-            rm -f "$KEYSTORE_FILE" "$APKS_FILE"
+            rm -f "$KEYSTORE_FILE" "$KS_PASS_FILE" "$KEY_PASS_FILE" "$APKS_FILE"
             rm -rf "$EXTRACT_DIR"
           }
           trap cleanup EXIT
@@ -139,6 +141,10 @@ jobs:
           fi
           echo "✔ Keystore certificate inspected with keytool and verified against approved SHA-256 fingerprint."
 
+          printf '%s' "$ANDROID_KEYSTORE_PASSWORD" > "$KS_PASS_FILE"
+          printf '%s' "$ANDROID_KEY_PASSWORD" > "$KEY_PASS_FILE"
+          chmod 600 "$KS_PASS_FILE" "$KEY_PASS_FILE"
+
           echo "Converting AAB to Universal APK with bundletool 1.18.3..."
           java -jar /tmp/bundletool.jar build-apks \
             --bundle="$AAB_FILE" \
@@ -146,8 +152,8 @@ jobs:
             --mode=universal \
             --ks="$KEYSTORE_FILE" \
             --ks-key-alias="$ANDROID_KEY_ALIAS" \
-            --ks-pass=env:ANDROID_KEYSTORE_PASSWORD \
-            --key-pass=env:ANDROID_KEY_PASSWORD
+            --ks-pass="file:$KS_PASS_FILE" \
+            --key-pass="file:$KEY_PASS_FILE"
 
           mkdir -p "$EXTRACT_DIR" apk-output
           unzip -q "$APKS_FILE" -d "$EXTRACT_DIR"
