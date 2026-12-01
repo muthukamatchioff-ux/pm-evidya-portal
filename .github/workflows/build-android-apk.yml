@@ -1,0 +1,211 @@
+name: PM e-Vidya Android Universal APK (Mobile Test)
+
+on:
+  push:
+    branches:
+      - feature/android-twa-pwa
+    paths:
+      - '.github/workflows/build-android-apk.yml'
+  workflow_dispatch:
+    inputs:
+      aab_run_id:
+        description: 'GitHub Actions Run ID of the validated AAB build (defaults to Run #14: 46590052259)'
+        required: false
+        default: '46590052259'
+        type: string
+
+permissions:
+  actions: read
+  contents: read
+
+jobs:
+  build-universal-apk:
+    name: Convert Validated Signed AAB to Universal APK
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    steps:
+      - name: Resolve Validated Source AAB Run
+        id: resolve_run
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          INPUT_RUN_ID: ${{ inputs.aab_run_id }}
+        run: |
+          TARGET_RUN_ID="${INPUT_RUN_ID:-46590052259}"
+          echo "Inspecting source AAB workflow run ID: $TARGET_RUN_ID"
+          RUN_JSON=$(curl -fsSL \
+            -H "Authorization: Bearer $GH_TOKEN" \
+            -H "Accept: application/vnd.github+json" \
+            "https://api.github.com/repos/${{ github.repository }}/actions/runs/${TARGET_RUN_ID}")
+
+          RUN_STATUS=$(echo "$RUN_JSON" | jq -r '.status')
+          RUN_CONCLUSION=$(echo "$RUN_JSON" | jq -r '.conclusion')
+          RUN_BRANCH=$(echo "$RUN_JSON" | jq -r '.head_branch')
+          RUN_SHA=$(echo "$RUN_JSON" | jq -r '.head_sha')
+
+          echo "Source Run Branch:     $RUN_BRANCH"
+          echo "Source Run Commit:     $RUN_SHA"
+          echo "Source Run Status:     $RUN_STATUS"
+          echo "Source Run Conclusion: $RUN_CONCLUSION"
+
+          if [ "$RUN_STATUS" != "completed" ] || [ "$RUN_CONCLUSION" != "success" ]; then
+            echo "::error::Source AAB run $TARGET_RUN_ID is not completed with success."
+            exit 1
+          fi
+
+          if [ "$RUN_BRANCH" != "feature/android-twa-pwa" ]; then
+            echo "::error::Source AAB run $TARGET_RUN_ID must originate from branch feature/android-twa-pwa (found: $RUN_BRANCH)."
+            exit 1
+          fi
+
+          echo "run_id=$TARGET_RUN_ID" >> "$GITHUB_OUTPUT"
+
+      - name: Download Validated AAB Artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: in.nimi.pmevidya-release-aab
+          run-id: ${{ steps.resolve_run.outputs.run_id }}
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          path: /tmp/aab-input
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v5
+        with:
+          distribution: 'temurin'
+          java-version: '17'
+
+      - name: Configure Android SDK Build-Tools 36.0.0 & Licenses
+        run: |
+          export ANDROID_HOME=/usr/local/lib/android/sdk
+          echo "ANDROID_HOME=$ANDROID_HOME" >> "$GITHUB_ENV"
+          echo "ANDROID_SDK_ROOT=$ANDROID_HOME" >> "$GITHUB_ENV"
+
+          if [ ! -x "$ANDROID_HOME/build-tools/36.0.0/apksigner" ] || [ ! -x "$ANDROID_HOME/build-tools/36.0.0/aapt2" ]; then
+            echo "Installing Android SDK Build-Tools 36.0.0..."
+            mkdir -p "$ANDROID_HOME/licenses"
+            yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses
+            "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "build-tools;36.0.0"
+          fi
+
+          test -x "$ANDROID_HOME/build-tools/36.0.0/apksigner" || { echo "::error::apksigner missing in build-tools/36.0.0"; exit 1; }
+          test -x "$ANDROID_HOME/build-tools/36.0.0/aapt2" || { echo "::error::aapt2 missing in build-tools/36.0.0"; exit 1; }
+          echo "$ANDROID_HOME/build-tools/36.0.0" >> "$GITHUB_PATH"
+          echo "✔ Android SDK Build-Tools 36.0.0 (apksigner, aapt2) ready."
+
+      - name: Validate Source AAB & Generate Signed Universal APK
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS || 'pmevidya' }}
+        run: |
+          KEYSTORE_FILE="/tmp/release.keystore"
+          APKS_FILE="/tmp/pmevidya-universal.apks"
+          EXTRACT_DIR="/tmp/apks-extracted"
+
+          cleanup() {
+            rm -f "$KEYSTORE_FILE" "$APKS_FILE"
+            rm -rf "$EXTRACT_DIR"
+          }
+          trap cleanup EXIT
+
+          if [ -z "$ANDROID_KEYSTORE_BASE64" ] || [ -z "$ANDROID_KEYSTORE_PASSWORD" ] || [ -z "$ANDROID_KEY_PASSWORD" ]; then
+            echo "::error::CRITICAL SECURITY ERROR: Required signing secrets are missing."
+            exit 1
+          fi
+
+          AAB_FILE=$(find /tmp/aab-input -name "*.aab" | head -n 1)
+          if [ -z "$AAB_FILE" ] || [ ! -f "$AAB_FILE" ]; then
+            echo "::error::Downloaded AAB file not found in /tmp/aab-input."
+            exit 1
+          fi
+
+          echo "Downloading bundletool 1.18.3..."
+          curl -fsSL "https://github.com/google/bundletool/releases/download/1.18.3/bundletool-all-1.18.3.jar" -o /tmp/bundletool.jar
+
+          echo "Validating source AAB..."
+          java -jar /tmp/bundletool.jar validate --bundle="$AAB_FILE"
+          echo "✔ Source AAB validated."
+
+          echo "$ANDROID_KEYSTORE_BASE64" | base64 -d > "$KEYSTORE_FILE"
+          chmod 600 "$KEYSTORE_FILE"
+
+          # Inspect the signing keystore certificate separately with keytool (never exposing credentials)
+          EXPECTED_FP="AD:E3:1B:02:C1:26:29:FF:54:00:88:FE:05:34:D5:7A:AE:15:11:C5:83:BD:44:61:9E:5D:1F:16:C5:1C:D0:2B"
+          KEYSTORE_FP=$(keytool -list -v -keystore "$KEYSTORE_FILE" -alias "$ANDROID_KEY_ALIAS" -storepass:env ANDROID_KEYSTORE_PASSWORD 2>&1 | grep "SHA256:" | head -n 1 | awk '{print $2}')
+          if [ "$KEYSTORE_FP" != "$EXPECTED_FP" ]; then
+            echo "::error::Keystore certificate fingerprint mismatch: $KEYSTORE_FP"
+            exit 1
+          fi
+          echo "✔ Keystore certificate inspected with keytool and verified against approved SHA-256 fingerprint."
+
+          echo "Converting AAB to Universal APK with bundletool 1.18.3..."
+          java -jar /tmp/bundletool.jar build-apks \
+            --bundle="$AAB_FILE" \
+            --output="$APKS_FILE" \
+            --mode=universal \
+            --ks="$KEYSTORE_FILE" \
+            --ks-key-alias="$ANDROID_KEY_ALIAS" \
+            --ks-pass=env:ANDROID_KEYSTORE_PASSWORD \
+            --key-pass=env:ANDROID_KEY_PASSWORD
+
+          mkdir -p "$EXTRACT_DIR" apk-output
+          unzip -q "$APKS_FILE" -d "$EXTRACT_DIR"
+          test -f "$EXTRACT_DIR/universal.apk" || { echo "::error::universal.apk missing from generated .apks archive."; exit 1; }
+
+          cp "$EXTRACT_DIR/universal.apk" apk-output/in.nimi.pmevidya-v1.0.0-universal-signed.apk
+          echo "✔ Universal APK generated at apk-output/in.nimi.pmevidya-v1.0.0-universal-signed.apk"
+
+      - name: Verify Signed APK (apksigner, aapt2, Hygiene Scan)
+        run: |
+          APK_PATH="apk-output/in.nimi.pmevidya-v1.0.0-universal-signed.apk"
+          test -f "$APK_PATH" || { echo "::error::APK file missing at $APK_PATH"; exit 1; }
+
+          APK_SIZE=$(stat -c%s "$APK_PATH")
+          test "$APK_SIZE" -gt 0 || { echo "::error::APK file size invalid: $APK_SIZE"; exit 1; }
+
+          echo "Verifying APK v2/v3 signature and signer certificate with apksigner..."
+          APKSIGNER_OUT=$(apksigner verify --verbose --print-certs "$APK_PATH")
+          echo "$APKSIGNER_OUT"
+
+          echo "$APKSIGNER_OUT" | grep -q "Verifies" || { echo "::error::apksigner verification failed."; exit 1; }
+          echo "$APKSIGNER_OUT" | grep -q "Verified using v2 scheme (APK Signature Scheme v2): true" || { echo "::error::APK Signature Scheme v2 not enabled (required for Android 15)."; exit 1; }
+
+          EXPECTED_HEX="ade31b02c12629ff540088fe0534d57aae1511c583bd44619e5d1f16c51cd02b"
+          APK_SHA256=$(echo "$APKSIGNER_OUT" | grep -i "Signer #1 certificate SHA-256 digest:" | head -n 1 | awk -F': ' '{print $2}' | tr '[:upper:]' '[:lower:]' | tr -d ':[:space:]')
+          if [ "$APK_SHA256" != "$EXPECTED_HEX" ]; then
+            echo "::error::APK signer SHA-256 fingerprint mismatch! Got: $APK_SHA256"
+            exit 1
+          fi
+          echo "✔ APK signature & SHA-256 fingerprint verified: AD:E3:1B:02:C1:26:29:FF:54:00:88:FE:05:34:D5:7A:AE:15:11:C5:83:BD:44:61:9E:5D:1F:16:C5:1C:D0:2B"
+
+          echo "Verifying APK package metadata with aapt2..."
+          BADGING=$(aapt2 dump badging "$APK_PATH")
+          echo "$BADGING" | head -n 5
+          echo "$BADGING" | grep -q "package: name='in.nimi.pmevidya' versionCode='1' versionName='1.0.0'" || { echo "::error::APK package metadata mismatch"; exit 1; }
+          echo "$BADGING" | grep -q "targetSdkVersion:'36'" || { echo "::error::APK targetSdkVersion 36 missing"; exit 1; }
+          echo "✔ APK metadata verified (package=in.nimi.pmevidya, versionCode=1, versionName=1.0.0, targetSdkVersion=36)."
+
+          echo "Scanning APK archive for embedded keystores or private keys..."
+          if unzip -l "$APK_PATH" | grep -iE "keystore|\.jks|\.p12|\.pem|keystore-info|\.key$" > /dev/null; then
+            echo "::error::CRITICAL SECURITY ERROR: Private signing material detected in APK."
+            exit 1
+          fi
+          echo "✔ Security scan passed: zero keystore or private-key files inside APK."
+
+          echo "=========================================================="
+          echo "SUCCESS: Signed Universal APK Verified"
+          echo "Artifact Path: $APK_PATH"
+          echo "Artifact Size: $APK_SIZE bytes"
+          echo "Package ID:    in.nimi.pmevidya"
+          echo "Version:       1.0.0 (Version Code: 1)"
+          echo "Target API:    36"
+          echo "=========================================================="
+
+      - name: Upload Signed Universal APK Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: in.nimi.pmevidya-universal-apk
+          path: apk-output/in.nimi.pmevidya-v1.0.0-universal-signed.apk
+          if-no-files-found: error
+          retention-days: 30
