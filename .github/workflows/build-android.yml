@@ -32,7 +32,6 @@ jobs:
       - name: Setup Gradle & Dependency Cache
         uses: gradle/actions/setup-gradle@v4
         with:
-          build-root-directory: android
           cache-read-only: false
 
       - name: Configure Preinstalled Android SDK & Licenses
