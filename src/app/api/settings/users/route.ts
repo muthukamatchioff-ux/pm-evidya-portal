@@ -1,5 +1,5 @@
 import { NextResponse } from 'next/server';
-import { prisma } from '@/lib/prisma';
+import { prisma, getFallbackMetadata } from '@/lib/prisma';
 import bcrypt from 'bcryptjs';
 import { getRole, checkAuth, getEmail } from '@/lib/auth';
 import { logAudit } from '@/lib/audit';
@@ -59,6 +59,12 @@ export async function POST(request: Request) {
     const existingUser = await prisma.user.findUnique({
       where: { email: normalizedEmail }
     });
+    if (getFallbackMetadata(existingUser)?.isFallback) {
+      return NextResponse.json(
+        { error: 'Database unavailable: user could not be verified or persisted.' },
+        { status: 503 }
+      );
+    }
 
     if (existingUser) {
       return NextResponse.json({ error: 'User with this email already exists' }, { status: 400 });
@@ -89,6 +95,12 @@ export async function POST(request: Request) {
         createdBy: true
       }
     });
+    if (!newUser || getFallbackMetadata(newUser)?.isFallback) {
+      return NextResponse.json(
+        { error: 'Database unavailable: user record was not persisted to PostgreSQL.' },
+        { status: 503 }
+      );
+    }
     
     await logAudit({
       action: 'CREATE_USER',

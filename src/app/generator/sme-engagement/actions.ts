@@ -1,6 +1,6 @@
 "use server";
 
-import { prisma } from '@/lib/prisma';
+import { prisma, getFallbackMetadata } from '@/lib/prisma';
 import { revalidatePath } from 'next/cache';
 import { requireAuth, checkAuth } from '@/lib/auth';
 
@@ -24,6 +24,9 @@ export async function saveSMERecord(smeData: any, trades: any[]) {
         }
       });
     }
+    if (!sme || getFallbackMetadata(sme)?.isFallback) {
+      return { success: false, message: 'Database unavailable: SME record was not persisted to PostgreSQL.' };
+    }
 
     // 2. Create or reuse Work Entries for each trade (prevent duplicates)
     for (const trade of trades) {
@@ -36,7 +39,7 @@ export async function saveSMERecord(smeData: any, trades: any[]) {
       });
 
       if (!existing) {
-        await prisma.sMEWorkEntry.create({
+        const createdEntry = await prisma.sMEWorkEntry.create({
           data: {
             smeId: sme.id,
             trade: trade.tradeName,
@@ -48,6 +51,9 @@ export async function saveSMERecord(smeData: any, trades: any[]) {
             status: "PENDING"
           }
         });
+        if (!createdEntry || getFallbackMetadata(createdEntry)?.isFallback) {
+          return { success: false, message: 'Database unavailable: SME work entry was not persisted to PostgreSQL.' };
+        }
       }
     }
 

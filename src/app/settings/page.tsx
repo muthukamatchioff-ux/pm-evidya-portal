@@ -1,6 +1,8 @@
 import React from 'react';
-import { prisma } from '@/lib/prisma';
 import SettingsClient from './SettingsClient';
+import { loadSettingsPageData } from './settingsData';
+
+export const dynamic = 'force-dynamic';
 
 export const metadata = {
   title: 'Settings | PM e-Vidya'
@@ -11,28 +13,34 @@ import { requireAuth, getEmail } from '@/lib/auth';
 export default async function SettingsPage() {
   await requireAuth(['ADMIN']);
   const currentAdminEmail = await getEmail();
-  const [budgetHeads, hrs, users, availableEpics] = await Promise.all([
-    prisma.budgetHead.findMany({
-      orderBy: { name: 'asc' }
-    }),
-    prisma.humanResource.findMany({
-      orderBy: { createdAt: 'desc' }
-    }),
-    prisma.user.findMany({
-      select: { id: true, email: true, name: true, role: true, status: true, designation: true, department: true, lastLogin: true, createdBy: true, createdAt: true } as any,
-      orderBy: { createdAt: 'desc' }
-    }) as Promise<any[]>,
-    prisma.sMEWorkEntry.findMany({
-      select: { id: true, epicSequence: true, trade: true, topic: true },
-      orderBy: { epicSequence: 'asc' }
-    })
-  ]);
+
+  const { budgetHeads, hrs, users, availableEpics, unavailableNotices } =
+    await loadSettingsPageData();
+
   return (
     <div style={{ padding: '24px', maxWidth: '800px', margin: '0 auto' }}>
       <header style={{ marginBottom: '24px' }}>
         <h1 style={{ fontSize: '24px', fontWeight: 600, color: 'var(--text-primary)' }}>Portal Settings</h1>
         <p style={{ color: 'var(--text-secondary)', marginTop: '8px' }}>Manage your PM e-Vidya application preferences and master configurations.</p>
       </header>
+
+      {unavailableNotices.length > 0 && (
+        <div
+          role="status"
+          style={{
+            marginBottom: '16px',
+            padding: '10px 14px',
+            borderRadius: '8px',
+            backgroundColor: '#fffbeb',
+            border: '1px solid #fcd34d',
+            color: '#92400e',
+            fontSize: '13px',
+            fontWeight: 500
+          }}
+        >
+          <strong>Fallback / Partial Settings Notice:</strong> {unavailableNotices.join(' | ')}
+        </div>
+      )}
 
       <div style={{ 
         backgroundColor: 'var(--surface-color)', 

@@ -4,7 +4,7 @@ import { cookies } from 'next/headers';
 import { revalidatePath } from 'next/cache';
 import { cache } from 'react';
 import bcrypt from 'bcryptjs';
-import { prisma } from '@/lib/prisma';
+import { prisma, getFallbackMetadata } from '@/lib/prisma';
 
 const ADMIN_EMAILS = [
   'muthukamatchi.off@gmail.com',
@@ -229,6 +229,12 @@ export async function register(email: string, password: string): Promise<{ succe
   const existingUser = await prisma.user.findUnique({
     where: { email: normalizedEmail }
   });
+  if (getFallbackMetadata(existingUser)?.isFallback) {
+    return {
+      success: false,
+      error: 'Registration is temporarily unavailable because the database could not be verified. Please try again shortly.'
+    };
+  }
 
   if (existingUser) {
     return { success: false, error: 'An account with this email already exists.' };
@@ -237,7 +243,7 @@ export async function register(email: string, password: string): Promise<{ succe
   try {
     const passwordHash = await bcrypt.hash(password, 10);
     
-    await prisma.user.create({
+    const createdUser = await prisma.user.create({
       data: {
         email: normalizedEmail,
         password: passwordHash,
@@ -246,6 +252,12 @@ export async function register(email: string, password: string): Promise<{ succe
         status: 'INACTIVE', // Requires admin approval, safe default
       }
     });
+    if (!createdUser || getFallbackMetadata(createdUser)?.isFallback) {
+      return {
+        success: false,
+        error: 'Registration failed: account could not be persisted to the PostgreSQL database.'
+      };
+    }
 
     return { success: true };
   } catch (err) {

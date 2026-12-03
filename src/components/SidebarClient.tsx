@@ -20,6 +20,8 @@ interface StaffMenuItem {
   icon: string;
 }
 
+const prefetchedSidebarRoutes = new Set<string>();
+
 const menuItems: MenuItem[] = [
   { name: 'Dashboard', path: '/dashboard', icon: '📊', allowedRoles: ['ADMIN', 'TEAM_MEMBER', 'VIEWER', 'HIGHER_OFFICIAL_VIEWER'] },
   
@@ -99,33 +101,21 @@ export default function SidebarClient({
     }
   }, [initialAssignmentCount]);
 
-  // Idle prefetch of primary heads so subsequent clicks are instantaneous (0ms)
+  // Lightweight idle prefetch for primary landing routes only (avoids 14-route dynamic SSR storm on mount)
   useEffect(() => {
+    if (isStaff) return;
     const timer = setTimeout(() => {
-      const coreRoutes = [
-        '/dashboard',
-        '/budget',
-        '/budget/annexure-1',
-        '/budget/annexure-2',
-        '/budget/annexure-3',
-        '/production-workflow',
-        '/reports',
-        '/reports/monthly-expenditure',
-        '/reports/ncert-report',
-        '/smes',
-        '/video-production',
-        '/content',
-        '/documents',
-        '/accounts',
-      ];
-      coreRoutes.forEach((route) => {
-        try {
-          router.prefetch(route);
-        } catch (_) {}
+      ['/dashboard', '/budget'].forEach((route) => {
+        if (route !== pathname && !prefetchedSidebarRoutes.has(route)) {
+          prefetchedSidebarRoutes.add(route);
+          try {
+            router.prefetch(route);
+          } catch (_) {}
+        }
       });
-    }, 200);
+    }, 1500);
     return () => clearTimeout(timer);
-  }, [router]);
+  }, [isStaff, pathname, router]);
 
   // Determine active tab for staff
   const currentTabParam = searchParams.get('tab');
@@ -299,7 +289,8 @@ export default function SidebarClient({
                 : (pathname === item.path || (item.path !== '/' && pathname?.startsWith(`${item.path}/`)));
 
               const handleNavPrefetch = (href: string) => {
-                if (href && href !== pathname) {
+                if (href && href !== pathname && !prefetchedSidebarRoutes.has(href)) {
+                  prefetchedSidebarRoutes.add(href);
                   try { router.prefetch(href); } catch {}
                 }
               };
@@ -308,7 +299,7 @@ export default function SidebarClient({
                 <React.Fragment key={item.path}>
                   <Link
                     href={item.path!}
-                    prefetch={true}
+                    prefetch={false}
                     onMouseEnter={() => handleNavPrefetch(item.path!)}
                     onTouchStart={() => handleNavPrefetch(item.path!)}
                     onFocus={() => handleNavPrefetch(item.path!)}
@@ -322,7 +313,7 @@ export default function SidebarClient({
                     <div style={{ display: 'flex', flexDirection: 'column', gap: '2px', marginTop: '2px', marginBottom: '4px' }}>
                       <Link
                         href="/reports/monthly-expenditure"
-                        prefetch={true}
+                        prefetch={false}
                         onMouseEnter={() => handleNavPrefetch('/reports/monthly-expenditure')}
                         onTouchStart={() => handleNavPrefetch('/reports/monthly-expenditure')}
                         onClick={closeMobile}
@@ -333,7 +324,7 @@ export default function SidebarClient({
                       </Link>
                       <Link
                         href="/reports/ncert-report"
-                        prefetch={true}
+                        prefetch={false}
                         onMouseEnter={() => handleNavPrefetch('/reports/ncert-report')}
                         onTouchStart={() => handleNavPrefetch('/reports/ncert-report')}
                         onClick={closeMobile}
@@ -344,7 +335,7 @@ export default function SidebarClient({
                       </Link>
                       <Link
                         href="/reports?type=head_wise"
-                        prefetch={true}
+                        prefetch={false}
                         onMouseEnter={() => handleNavPrefetch('/reports?type=head_wise')}
                         onTouchStart={() => handleNavPrefetch('/reports?type=head_wise')}
                         onClick={closeMobile}
@@ -355,7 +346,7 @@ export default function SidebarClient({
                       </Link>
                       <Link
                         href="/reports?type=annexure_summary"
-                        prefetch={true}
+                        prefetch={false}
                         onMouseEnter={() => handleNavPrefetch('/reports?type=annexure_summary')}
                         onTouchStart={() => handleNavPrefetch('/reports?type=annexure_summary')}
                         onClick={closeMobile}
@@ -366,7 +357,7 @@ export default function SidebarClient({
                       </Link>
                       <Link
                         href="/reports?type=custom"
-                        prefetch={true}
+                        prefetch={false}
                         onMouseEnter={() => handleNavPrefetch('/reports?type=custom')}
                         onTouchStart={() => handleNavPrefetch('/reports?type=custom')}
                         onClick={closeMobile}

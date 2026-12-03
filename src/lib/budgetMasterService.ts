@@ -13,24 +13,42 @@
  * Budget Master (Prisma BudgetComponent) -> Canonical Budget Master Service -> All Reports & Dashboards
  */
 
-import { prisma } from '@/lib/prisma';
+import { prisma, getFallbackMetadata } from '@/lib/prisma';
+import { markFallbackResult } from '@/lib/dbResilience';
 import { cachedQuery, CACHE_TAGS, invalidateFinancialCaches } from '@/lib/dataCache';
 import { REAL_PM_EVIDYA_BUDGET_COMPONENTS, REAL_PM_EVIDYA_BUDGET_HEADS } from '@/lib/fallbackData';
 
-const fetchOnlineBudgetComponentsCached = cachedQuery(
+class BudgetMasterFallbackSentinel extends Error {
+  reason: string;
+  constructor(reason: string) {
+    super(`BUDGET_MASTER_FALLBACK:${reason}`);
+    this.name = 'BudgetMasterFallbackSentinel';
+    this.reason = reason;
+  }
+}
+
+const fetchVerifiedOnlineBudgetComponentsCached = cachedQuery(
   async () => {
-    return await prisma.budgetComponent.findMany({
+    const components = await prisma.budgetComponent.findMany({
       where: { componentNo: { lte: 6 } }, // Strictly online components 1 to 6 (Head 7 offline-only)
       orderBy: { componentNo: 'asc' }
     });
+    const fallbackMeta = getFallbackMetadata(components);
+    if (fallbackMeta?.isFallback) {
+      throw new BudgetMasterFallbackSentinel(fallbackMeta.reason || 'LIVESTORE_FALLBACK');
+    }
+    if (!components || components.length === 0) {
+      throw new BudgetMasterFallbackSentinel('EMPTY_BUDGET_COMPONENTS');
+    }
+    return components;
   },
   ['budget-master-online-components-v1'],
   { revalidate: 300, tags: [CACHE_TAGS.BUDGET_MASTER] }
 );
 
-export const getCachedBudgetComponentsWithAnnexures = cachedQuery(
+const fetchVerifiedBudgetComponentsWithAnnexuresCached = cachedQuery(
   async () => {
-    return await prisma.budgetComponent.findMany({
+    const components = await prisma.budgetComponent.findMany({
       where: { componentNo: { lte: 6 } },
       include: {
         annexureI: true,
@@ -42,6 +60,14 @@ export const getCachedBudgetComponentsWithAnnexures = cachedQuery(
       },
       orderBy: { componentNo: 'asc' }
     });
+    const fallbackMeta = getFallbackMetadata(components);
+    if (fallbackMeta?.isFallback) {
+      throw new BudgetMasterFallbackSentinel(fallbackMeta.reason || 'LIVESTORE_FALLBACK');
+    }
+    if (!components || components.length === 0) {
+      throw new BudgetMasterFallbackSentinel('EMPTY_BUDGET_COMPONENTS');
+    }
+    return components;
   },
   ['budget-master-components-with-annexures-v1'],
   {
@@ -60,6 +86,25 @@ export const getCachedBudgetComponentsWithAnnexures = cachedQuery(
   }
 );
 
+export async function getCachedBudgetComponentsWithAnnexures() {
+  try {
+    return await fetchVerifiedBudgetComponentsWithAnnexuresCached();
+  } catch (err: any) {
+    const reason =
+      err instanceof BudgetMasterFallbackSentinel
+        ? err.reason
+        : String(err?.code || err?.message || 'DB_ERROR');
+    return markFallbackResult([], {
+      isFallback: true,
+      source: 'livestore_fallback',
+      model: 'BudgetComponent',
+      operation: 'findMany',
+      reason,
+      timestamp: new Date().toISOString(),
+    });
+  }
+}
+
 export interface AuthoritativeBudgetComponent {
   componentNo: number;
   id: string;
@@ -72,6 +117,9 @@ export interface AuthoritativeSanctionedBudgetsResult {
   componentBudgetMap: Record<number, number>; // componentNo -> approvedBudget (INR)
   totalSanctionedBudget: number;               // Sum of 6 online components (INR)
   components: AuthoritativeBudgetComponent[];
+  dataSource?: 'database' | 'fallback';
+  isFallback?: boolean;
+  fallbackReason?: string;
 }
 
 export interface AuthoritativeComponentSummary {
@@ -97,6 +145,9 @@ export interface AuthoritativeBudgetSummaryResult {
   overallUtilizationPercent: number;
   totalRecordsCount: number;
   components: AuthoritativeComponentSummary[];
+  dataSource?: 'database' | 'fallback';
+  isFallback?: boolean;
+  fallbackReason?: string;
 }
 
 // Canonical component metadata
@@ -168,9 +219,11 @@ export const CANONICAL_ONLINE_COMPONENT_META: Array<{
 export async function getAuthoritativeSanctionedBudgets(): Promise<AuthoritativeSanctionedBudgetsResult> {
   const componentBudgetMap: Record<number, number> = {};
   const components: AuthoritativeBudgetComponent[] = [];
+  let usedFallback = false;
+  let fallbackReason: string | undefined;
 
   try {
-    const dbComponents = await fetchOnlineBudgetComponentsCached();
+    const dbComponents = await fetchVerifiedOnlineBudgetComponentsCached();
 
     if (dbComponents && dbComponents.length > 0) {
       dbComponents.forEach((c: any) => {
@@ -185,14 +238,24 @@ export async function getAuthoritativeSanctionedBudgets(): Promise<Authoritative
           annexureRoman: roman
         });
       });
+    } else {
+      usedFallback = true;
+      fallbackReason = 'EMPTY_BUDGET_COMPONENTS';
     }
-  } catch (err) {
+  } catch (err: any) {
+    usedFallback = true;
+    fallbackReason =
+      err instanceof BudgetMasterFallbackSentinel
+        ? err.reason
+        : String(err?.code || err?.message || 'DB_ERROR');
     console.warn('[BudgetMasterService] Could not query Prisma BudgetComponent, using canonical fallback:', err);
   }
 
   // Ensure all 6 components are populated using fallback if missing in DB response
   for (const meta of CANONICAL_ONLINE_COMPONENT_META) {
     if (componentBudgetMap[meta.componentNo] === undefined) {
+      usedFallback = true;
+      if (!fallbackReason) fallbackReason = `MISSING_COMPONENT_${meta.componentNo}`;
       const fallbackComp = REAL_PM_EVIDYA_BUDGET_COMPONENTS.find(c => c.componentNo === meta.componentNo);
       const budget = fallbackComp ? (Number(fallbackComp.approvedBudget) || 0) : 0;
       componentBudgetMap[meta.componentNo] = budget;
@@ -214,7 +277,10 @@ export async function getAuthoritativeSanctionedBudgets(): Promise<Authoritative
   return {
     componentBudgetMap,
     totalSanctionedBudget,
-    components
+    components,
+    dataSource: usedFallback ? 'fallback' : 'database',
+    isFallback: usedFallback,
+    ...(fallbackReason ? { fallbackReason } : {}),
   };
 }
 
@@ -230,13 +296,17 @@ export async function getAuthoritativeBudgetSummary(options?: {
   financialYear?: string;
   projectId?: string;
 }): Promise<AuthoritativeBudgetSummaryResult> {
-  const [{ componentBudgetMap, totalSanctionedBudget, components: masterComps }, dbComps] = await Promise.all([
+  const [masterResult, dbComps] = await Promise.all([
     getAuthoritativeSanctionedBudgets(),
     getCachedBudgetComponentsWithAnnexures().catch((err) => {
       console.warn('[BudgetMasterService] Prisma expenditure fetch error, using fallback records:', err);
       return [] as any[];
     })
   ]);
+  const { componentBudgetMap, totalSanctionedBudget } = masterResult;
+  const annexureFallbackMeta = getFallbackMetadata(dbComps);
+  const summaryUsedFallback = Boolean(masterResult.isFallback || annexureFallbackMeta?.isFallback || !dbComps || dbComps.length === 0);
+  const summaryFallbackReason = masterResult.fallbackReason || annexureFallbackMeta?.reason || (dbComps?.length === 0 ? 'EMPTY_ANNEXURE_COMPONENTS' : undefined);
 
   let totalExpenditure = 0;
   let totalRecordsCount = 0;
@@ -291,7 +361,7 @@ export async function getAuthoritativeBudgetSummary(options?: {
 
     return {
       componentNo: meta.componentNo,
-      id: masterComps.find(c => c.componentNo === meta.componentNo)?.id || `comp-${meta.componentNo}`,
+      id: masterResult.components.find(c => c.componentNo === meta.componentNo)?.id || `comp-${meta.componentNo}`,
       name: meta.name,
       shortName: meta.shortName,
       annexureRoman: meta.annexureRoman,
@@ -317,7 +387,10 @@ export async function getAuthoritativeBudgetSummary(options?: {
     totalAvailableBalance,
     overallUtilizationPercent,
     totalRecordsCount,
-    components: componentSummaries
+    components: componentSummaries,
+    dataSource: summaryUsedFallback ? 'fallback' : 'database',
+    isFallback: summaryUsedFallback,
+    ...(summaryFallbackReason ? { fallbackReason: summaryFallbackReason } : {}),
   };
 }
 

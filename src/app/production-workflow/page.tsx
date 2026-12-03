@@ -29,7 +29,12 @@ export default async function ProductionWorkflowPage() {
     epics: [],
     registeredCameramen: [],
     registeredEditors: [],
-    recentNotifications: []
+    recentNotifications: [],
+    notificationLogStatus: {
+      status: 'UNAVAILABLE' as const,
+      available: false,
+      notice: res.error || 'Workflow dashboard data temporarily unavailable.'
+    }
   };
 
   return <ProductionWorkflowClient initialData={initialData} role={role} />;

@@ -1,6 +1,8 @@
 import { NextResponse } from 'next/server';
 import { syncAnnexuresIfNeeded } from '@/lib/syncAnnexures';
 import { prisma } from '@/lib/prisma';
+import { checkAuth } from '@/lib/auth';
+import { getFallbackMetadata } from '@/lib/dbResilience';
 import { getCachedBudgetComponentsWithAnnexures } from '@/lib/budgetMasterService';
 import { invalidateFinancialCaches } from '@/lib/dataCache';
 
@@ -8,6 +10,14 @@ export const dynamic = 'force-dynamic';
 export const revalidate = 0;
 
 export async function GET(request: Request) {
+  const auth = await checkAuth(['ADMIN']);
+  if (!auth.success) {
+    return NextResponse.json(
+      { success: false, error: auth.error || 'Unauthorized: Admin access required.' },
+      { status: 403 }
+    );
+  }
+
   const { searchParams } = new URL(request.url);
   // Explicit maintenance action: cleanup any orphan test SMEs with 0 work entries (only when requested)
   if (searchParams.get('cleanup_orphans') === 'true') {
@@ -22,12 +32,20 @@ export async function GET(request: Request) {
           ]
         }
       });
+      if (getFallbackMetadata(orphanSmes)?.isFallback) {
+        return NextResponse.json(
+          { success: false, error: 'Database unavailable: cannot execute cleanup against fallback store.' },
+          { status: 503 }
+        );
+      }
       for (const orphan of orphanSmes) {
         try { await prisma.document.deleteMany({ where: { workEntry: { smeId: orphan.id } } }); } catch (_) {}
         try { await prisma.payment.deleteMany({ where: { workEntry: { smeId: orphan.id } } }); } catch (_) {}
         try { await prisma.sME.delete({ where: { id: orphan.id } }); } catch (_) {}
       }
-    } catch (_) {}
+    } catch (e: any) {
+      return NextResponse.json({ success: false, error: e?.message || 'Cleanup failed.' }, { status: 503 });
+    }
   }
   
   if (searchParams.get('audit') === 'true') {
@@ -35,7 +53,13 @@ export async function GET(request: Request) {
       take: 50,
       orderBy: { createdAt: 'desc' }
     });
-    return NextResponse.json({ success: true, logs });
+    const isFallback = Boolean(getFallbackMetadata(logs)?.isFallback);
+    return NextResponse.json({
+      success: true,
+      dataSource: isFallback ? 'livestore_fallback' : 'postgresql',
+      isFallback,
+      logs
+    });
   }
 
   if (searchParams.get('summary') === 'true' || searchParams.get('update_budgets') === 'true') {
@@ -49,16 +73,20 @@ export async function GET(request: Request) {
       6: 500000
     };
 
-    let needsBudgetUpdate = searchParams.get('update_budgets') === 'true';
+    const needsBudgetUpdate = searchParams.get('update_budgets') === 'true';
     if (needsBudgetUpdate) {
       for (const [compNoStr, budget] of Object.entries(targetBudgets)) {
         const compNo = parseInt(compNoStr, 10);
-        try {
-          await prisma.budgetComponent.update({
-            where: { componentNo: compNo },
-            data: { approvedBudget: budget }
-          });
-        } catch (_) {}
+        const updatedComp = await prisma.budgetComponent.update({
+          where: { componentNo: compNo },
+          data: { approvedBudget: budget }
+        }).catch(() => null);
+        if (!updatedComp || getFallbackMetadata(updatedComp)?.isFallback) {
+          return NextResponse.json(
+            { success: false, error: 'Database unavailable: budget updates cannot be persisted to fallback store.' },
+            { status: 503 }
+          );
+        }
       }
       try {
         await prisma.budgetHead.updateMany({ where: { name: { contains: 'HUMAN RESOURCE' } }, data: { approvedBudget: 7200000 } });
@@ -82,6 +110,7 @@ export async function GET(request: Request) {
           orderBy: { componentNo: 'asc' }
         })
       : await getCachedBudgetComponentsWithAnnexures();
+    const isFallback = Boolean(getFallbackMetadata(components)?.isFallback);
 
     let grandBudget = 0;
     let grandExpenditure = 0;
@@ -139,6 +168,8 @@ export async function GET(request: Request) {
 
     return NextResponse.json({
       success: true,
+      dataSource: isFallback ? 'livestore_fallback' : 'postgresql',
+      isFallback,
       version: 'v2.4.5-budget-revision-197L',
       reportingPeriod: 'June 2026 – September 2026 (Q2 FY 2026-27)',
       statementDate: '07-Oct-2026',
@@ -159,6 +190,13 @@ export async function GET(request: Request) {
 }
 
 export async function POST(request: Request) {
+  const auth = await checkAuth(['ADMIN']);
+  if (!auth.success) {
+    return NextResponse.json(
+      { success: false, error: auth.error || 'Unauthorized: Admin access required.' },
+      { status: 403 }
+    );
+  }
   const { searchParams } = new URL(request.url);
   let force = searchParams.get('force') === 'true' || searchParams.get('force') === '1';
   try {

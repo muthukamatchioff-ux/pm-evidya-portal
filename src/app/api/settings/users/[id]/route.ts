@@ -1,5 +1,5 @@
 import { NextResponse } from 'next/server';
-import { prisma } from '@/lib/prisma';
+import { prisma, getFallbackMetadata } from '@/lib/prisma';
 import { checkAuth, getEmail } from '@/lib/auth';
 import { logAudit } from '@/lib/audit';
 
@@ -12,6 +12,9 @@ export async function PATCH(request: Request, context: { params: Promise<{ id: s
 
     const { id } = await context.params;
     const targetUser = await prisma.user.findUnique({ where: { id } });
+    if (getFallbackMetadata(targetUser)?.isFallback) {
+      return NextResponse.json({ error: 'Database unavailable: cannot update user while in fallback mode.' }, { status: 503 });
+    }
     if (!targetUser) {
       return NextResponse.json({ error: 'User not found in database.' }, { status: 404 });
     }
@@ -111,6 +114,12 @@ export async function PATCH(request: Request, context: { params: Promise<{ id: s
         updatedAt: true
       }
     });
+    if (!updatedUser || getFallbackMetadata(updatedUser)?.isFallback) {
+      return NextResponse.json(
+        { error: 'Database unavailable: user update was not persisted to PostgreSQL.' },
+        { status: 503 }
+      );
+    }
 
     await logAudit({
       action: 'UPDATE_USER',
@@ -148,6 +157,12 @@ export async function DELETE(request: Request, context: { params: Promise<{ id: 
         auditLogs: { select: { id: true }, take: 1 }
       }
     });
+    if (getFallbackMetadata(targetUser)?.isFallback) {
+      return NextResponse.json(
+        { error: 'Database unavailable: cannot delete or deactivate user while in fallback mode.' },
+        { status: 503 }
+      );
+    }
 
     if (!targetUser) {
       return NextResponse.json({ error: 'User not found in database.' }, { status: 404 });
@@ -201,6 +216,12 @@ export async function DELETE(request: Request, context: { params: Promise<{ id: 
           updatedAt: true
         }
       });
+      if (!deactivatedUser || getFallbackMetadata(deactivatedUser)?.isFallback) {
+        return NextResponse.json(
+          { error: 'Database unavailable: user deactivation was not persisted to PostgreSQL.' },
+          { status: 503 }
+        );
+      }
 
       await logAudit({
         action: 'DEACTIVATE_USER_SAFE',
@@ -219,9 +240,15 @@ export async function DELETE(request: Request, context: { params: Promise<{ id: 
     }
 
     // 5. If completely unreferenced, execute safe permanent deletion
-    await prisma.user.delete({
+    const deletedUser = await prisma.user.delete({
       where: { id }
     });
+    if (!deletedUser || getFallbackMetadata(deletedUser)?.isFallback) {
+      return NextResponse.json(
+        { error: 'Database unavailable: user deletion was not persisted to PostgreSQL.' },
+        { status: 503 }
+      );
+    }
 
     await logAudit({
       action: 'DELETE_USER_PERMANENT',

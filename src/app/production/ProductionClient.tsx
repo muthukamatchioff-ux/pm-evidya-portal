@@ -4,7 +4,20 @@ import React, { useState } from 'react';
 import Link from 'next/link';
 import styles from './production.module.css';
 
-export default function ProductionClient({ records }: { records: any[] }) {
+export interface ProductionDataSourceInfo {
+  source: 'database' | 'livestore_fallback' | 'unavailable';
+  isFallback: boolean;
+  reason?: string;
+  notice?: string;
+}
+
+export default function ProductionClient({
+  records,
+  dataSource
+}: {
+  records: any[];
+  dataSource?: ProductionDataSourceInfo;
+}) {
   const [search, setSearch] = useState('');
   const [statusFilter, setStatusFilter] = useState('');
 
@@ -24,6 +37,26 @@ export default function ProductionClient({ records }: { records: any[] }) {
 
   return (
     <>
+      {dataSource?.isFallback && (
+        <div
+          role="status"
+          style={{
+            margin: '16px 16px 0 16px',
+            padding: '10px 14px',
+            borderRadius: '8px',
+            backgroundColor: '#fffbeb',
+            border: '1px solid #fcd34d',
+            color: '#92400e',
+            fontSize: '13px',
+            fontWeight: 500
+          }}
+        >
+          <strong>
+            {dataSource.source === 'livestore_fallback' ? 'LiveStore Fallback Active' : 'Database Table Unavailable'}:
+          </strong>{' '}
+          {dataSource.notice || 'Showing fallback store state rather than persisted ProductionRecord rows.'}
+        </div>
+      )}
       <div className={styles.controls} style={{ padding: '16px' }}>
         <div className={styles.searchGroup}>
           <input 

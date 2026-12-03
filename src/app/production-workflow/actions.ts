@@ -4,7 +4,22 @@ import { prisma } from '@/lib/prisma';
 import { checkAuth, getEmail, getRole } from '@/lib/auth';
 import { revalidatePath } from 'next/cache';
 import { invalidateVideoAndProductionCaches } from '@/lib/dataCache';
-import { queueNotification, getRecentNotificationLogs, retryNotification } from '@/lib/notifications';
+import { getFallbackMetadata } from '@/lib/dbResilience';
+import {
+  queueNotification,
+  getRecentNotificationLogsWithStatus,
+  retryNotification,
+  NotificationLogsResult,
+} from '@/lib/notifications';
+
+function assertWorkflowDbRecord<T>(result: T, actionLabel: string): T {
+  if (!result || getFallbackMetadata(result)?.isFallback) {
+    throw new Error(
+      `Database unavailable: ${actionLabel} could not be persisted to PostgreSQL (fallback storage is read-only).`
+    );
+  }
+  return result;
+}
 
 function formatEpicCode(epicSeq: number | null | undefined): string {
   if (!epicSeq) return 'EPIC-NEW';
@@ -107,6 +122,7 @@ export interface DashboardWorkflowData {
     department: string | null;
   }>;
   recentNotifications: any[];
+  notificationLogStatus?: Omit<NotificationLogsResult, 'logs'>;
 }
 
 export async function getProductionWorkflowDashboardData(): Promise<{
@@ -121,7 +137,7 @@ export async function getProductionWorkflowDashboardData(): Promise<{
 
   try {
     // 1. Fetch all canonical SMEWorkEntries (16 EPIC records) with full video production relations
-    const [entries, cameramen, editors, notifications] = await Promise.all([
+    const [entries, cameramen, editors, notificationResult] = await Promise.all([
       prisma.sMEWorkEntry.findMany({
         include: {
           sme: true,
@@ -150,7 +166,7 @@ export async function getProductionWorkflowDashboardData(): Promise<{
         select: { id: true, name: true, email: true, role: true, status: true, department: true },
         orderBy: { name: 'asc' }
       }),
-      getRecentNotificationLogs(25)
+      getRecentNotificationLogsWithStatus(25)
     ]);
 
     // Build unified workflow models
@@ -472,7 +488,13 @@ export async function getProductionWorkflowDashboardData(): Promise<{
         epics: workflowEpics,
         registeredCameramen: cameramen,
         registeredEditors: editors,
-        recentNotifications: notifications
+        recentNotifications: notificationResult.logs,
+        notificationLogStatus: {
+          status: notificationResult.status,
+          available: notificationResult.available,
+          reason: notificationResult.reason,
+          notice: notificationResult.notice
+        }
       }
     };
   } catch (error: any) {
@@ -507,6 +529,7 @@ export async function assignCameramanToEpic(params: {
     if (!entry) {
       return { success: false, error: 'Target EPIC record not found.' };
     }
+    assertWorkflowDbRecord(entry, 'load target EPIC');
 
     // Validate that selected user is an active registered CAMERAMAN
     const cameraman = await prisma.user.findUnique({
@@ -519,17 +542,19 @@ export async function assignCameramanToEpic(params: {
         error: 'Validation Error: Selected user must be an active registered Cameraman.'
       };
     }
+    assertWorkflowDbRecord(cameraman, 'verify cameraman account');
 
     // Persist assignment
     await prisma.$transaction(async (tx: any) => {
       // 1. Update SMEWorkEntry with canonical cameramanId
-      await tx.sMEWorkEntry.update({
+      const updatedEntry = await tx.sMEWorkEntry.update({
         where: { id: entry.id },
         data: {
           cameramanId: cameraman.id,
           cameramanAssignedAt: new Date()
         }
       });
+      assertWorkflowDbRecord(updatedEntry, 'assign cameraman to EPIC');
 
       // 2. Synchronize existing ShootingSchedules
       if (entry.shootingSchedules.length > 0) {
@@ -651,6 +676,7 @@ export async function assignEditorToEpic(params: {
     if (!entry) {
       return { success: false, error: 'Target EPIC record not found.' };
     }
+    assertWorkflowDbRecord(entry, 'load target EPIC');
 
     // Verify that all shooting schedules are marked Completed
     const schedules = entry.shootingSchedules;
@@ -683,17 +709,19 @@ export async function assignEditorToEpic(params: {
         error: 'Validation Error: Selected user must be an active registered Editor.'
       };
     }
+    assertWorkflowDbRecord(editor, 'verify editor account');
 
     // Persist assignment
     await prisma.$transaction(async (tx: any) => {
       // 1. Update SMEWorkEntry with canonical editorId
-      await tx.sMEWorkEntry.update({
+      const updatedEntry = await tx.sMEWorkEntry.update({
         where: { id: entry.id },
         data: {
           editorId: editor.id,
           editorAssignedAt: new Date()
         }
       });
+      assertWorkflowDbRecord(updatedEntry, 'assign editor to EPIC');
 
       // 2. Synchronize existing VideoEditorRecords
       if (entry.videoEditorRecords.length > 0) {
@@ -815,6 +843,7 @@ export async function publishEpicToLibrary(params: {
     if (!entry) {
       return { success: false, error: 'Target EPIC record not found.' };
     }
+    assertWorkflowDbRecord(entry, 'load target EPIC');
 
     // Idempotency: If already published, confirm status
     if (entry.isPublished) {
@@ -853,7 +882,7 @@ export async function publishEpicToLibrary(params: {
 
     await prisma.$transaction(async (tx: any) => {
       // 1. Mark SMEWorkEntry as published
-      await tx.sMEWorkEntry.update({
+      const updatedEntry = await tx.sMEWorkEntry.update({
         where: { id: entry.id },
         data: {
           isPublished: true,
@@ -862,6 +891,7 @@ export async function publishEpicToLibrary(params: {
           status: 'COMPLETED'
         }
       });
+      assertWorkflowDbRecord(updatedEntry, 'publish EPIC to library');
 
       // 2. Ensure each deliverable is synchronized into VideoLibrary
       for (const ed of editorRecs) {
@@ -993,6 +1023,7 @@ export async function reviewEditorSubmission(params: {
     if (!workEntry) {
       return { success: false, error: 'EPIC record not found in database.' };
     }
+    assertWorkflowDbRecord(workEntry, 'load target EPIC');
 
     const cleanVidId = (params.videoId || '').replace(/^(ed-|shoot-)/, '');
     let matchingEditor = workEntry.videoEditorRecords.find((e: any) =>
@@ -1026,25 +1057,27 @@ export async function reviewEditorSubmission(params: {
       meta.adminReviewedAt = now;
       meta.adminReviewedBy = adminEmail;
 
-      await prisma.videoEditorRecord.update({
+      const updatedEditorRec = await prisma.videoEditorRecord.update({
         where: { id: matchingEditor.id },
         data: {
           status: 'Completed',
           reviewComments: JSON.stringify(meta)
         }
       });
+      assertWorkflowDbRecord(updatedEditorRec, 'approve editor submission');
     } else {
       meta.submissionStatus = 'Revision Required';
       meta.adminReviewComments = params.adminComments || 'Corrections requested by Admin.';
       meta.adminReviewedAt = now;
       meta.adminReviewedBy = adminEmail;
 
-      await prisma.videoEditorRecord.update({
+      const updatedEditorRec = await prisma.videoEditorRecord.update({
         where: { id: matchingEditor.id },
         data: {
           reviewComments: JSON.stringify(meta)
         }
       });
+      assertWorkflowDbRecord(updatedEditorRec, 'request submission revision');
     }
 
     await prisma.auditLog.create({
@@ -1106,6 +1139,7 @@ export async function assignCameramanToVideo(params: {
     if (!entry) {
       return { success: false, error: 'Target EPIC record not found.' };
     }
+    assertWorkflowDbRecord(entry, 'load target EPIC');
 
     const cameraman = await prisma.user.findUnique({
       where: { id: params.cameramanUserId }
@@ -1117,6 +1151,7 @@ export async function assignCameramanToVideo(params: {
         error: 'Validation Error: Selected user must be an active registered Cameraman.'
       };
     }
+    assertWorkflowDbRecord(cameraman, 'verify cameraman account');
 
     const cleanVidId = (params.videoId || '').replace(/^shoot-/, '');
     const matchingLib = entry.videoLibraries.find((vl: any) => vl.id === cleanVidId || vl.id === params.videoId);
@@ -1131,15 +1166,16 @@ export async function assignCameramanToVideo(params: {
 
     await prisma.$transaction(async (tx: any) => {
       if (targetSchedule) {
-        await tx.shootingSchedule.update({
+        const updatedSchedule = await tx.shootingSchedule.update({
           where: { id: targetSchedule.id },
           data: {
             cameramanId: cameraman.id,
             cameraman: cameraman.name || cameraman.email
           }
         });
+        assertWorkflowDbRecord(updatedSchedule, 'assign cameraman to topic');
       } else {
-        await tx.shootingSchedule.create({
+        const createdSchedule = await tx.shootingSchedule.create({
           data: {
             workEntryId: entry.id,
             videoTitle: targetTitle,
@@ -1148,16 +1184,18 @@ export async function assignCameramanToVideo(params: {
             status: 'Yet to Shoot'
           }
         });
+        assertWorkflowDbRecord(createdSchedule, 'assign cameraman to topic');
       }
 
       if (!entry.cameramanId) {
-        await tx.sMEWorkEntry.update({
+        const updatedEntry = await tx.sMEWorkEntry.update({
           where: { id: entry.id },
           data: {
             cameramanId: cameraman.id,
             cameramanAssignedAt: new Date()
           }
         });
+        assertWorkflowDbRecord(updatedEntry, 'assign cameraman to topic');
       }
 
       await tx.auditLog.create({
@@ -1237,6 +1275,7 @@ export async function assignEditorToVideo(params: {
     if (!entry) {
       return { success: false, error: 'Target EPIC record not found.' };
     }
+    assertWorkflowDbRecord(entry, 'load target EPIC');
 
     const editor = await prisma.user.findUnique({
       where: { id: params.editorUserId }
@@ -1248,6 +1287,7 @@ export async function assignEditorToVideo(params: {
         error: 'Validation Error: Selected user must be an active registered Editor.'
       };
     }
+    assertWorkflowDbRecord(editor, 'verify editor account');
 
     const cleanVidId = (params.videoId || '').replace(/^(ed-|shoot-)/, '');
     const matchingLib = entry.videoLibraries.find((vl: any) => vl.id === cleanVidId || vl.id === params.videoId);
@@ -1281,7 +1321,7 @@ export async function assignEditorToVideo(params: {
 
     await prisma.$transaction(async (tx: any) => {
       if (targetEditorRecord) {
-        await tx.videoEditorRecord.update({
+        const updatedEditorRecord = await tx.videoEditorRecord.update({
           where: { id: targetEditorRecord.id },
           data: {
             editorId: editor.id,
@@ -1289,8 +1329,9 @@ export async function assignEditorToVideo(params: {
             status: targetEditorRecord.status === 'NOT_STARTED' ? 'Pending' : targetEditorRecord.status
           }
         });
+        assertWorkflowDbRecord(updatedEditorRecord, 'assign editor to topic');
       } else {
-        await tx.videoEditorRecord.create({
+        const createdEditorRecord = await tx.videoEditorRecord.create({
           data: {
             workEntryId: entry.id,
             assignedVideo: targetTitle,
@@ -1299,16 +1340,18 @@ export async function assignEditorToVideo(params: {
             status: 'Pending'
           }
         });
+        assertWorkflowDbRecord(createdEditorRecord, 'assign editor to topic');
       }
 
       if (!entry.editorId) {
-        await tx.sMEWorkEntry.update({
+        const updatedEntry = await tx.sMEWorkEntry.update({
           where: { id: entry.id },
           data: {
             editorId: editor.id,
             editorAssignedAt: new Date()
           }
         });
+        assertWorkflowDbRecord(updatedEntry, 'assign editor to topic');
       }
 
       await tx.auditLog.create({

@@ -1,5 +1,6 @@
 import { NextResponse } from 'next/server';
 import { prisma } from '@/lib/prisma';
+import { retryTransientDbOperation } from '@/lib/dbResilience';
 
 export const dynamic = 'force-dynamic';
 export const revalidate = 0;
@@ -11,7 +12,7 @@ export async function GET(request: Request) {
   let dbStatus = 'untested';
   if (checkDb) {
     try {
-      await prisma.$queryRaw`SELECT 1`;
+      await retryTransientDbOperation(() => prisma.$queryRaw`SELECT 1`, { delays: [200, 500] });
       dbStatus = 'connected';
     } catch (e: any) {
       dbStatus = `disconnected: ${e.message || 'error'}`;

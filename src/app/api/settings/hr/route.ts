@@ -1,6 +1,7 @@
 import { NextResponse } from 'next/server';
 import { prisma } from '@/lib/prisma';
-import { getRole, checkAuth } from '@/lib/auth';
+import { getRole } from '@/lib/auth';
+import { getFallbackMetadata, isMissingTableError } from '@/lib/dbResilience';
 
 export async function POST(req: Request) {
   const role = await getRole();
@@ -15,9 +16,21 @@ export async function POST(req: Request) {
         joiningDate: new Date(data.joiningDate),
       }
     });
+    if (!hr || getFallbackMetadata(hr)?.isFallback) {
+      return NextResponse.json(
+        { error: 'HumanResource database table is unavailable; record was not persisted.' },
+        { status: 503 }
+      );
+    }
     return NextResponse.json(hr, { status: 201 });
   } catch (error) {
     console.error('HR Create Error:', error);
+    if (isMissingTableError(error, 'HumanResource')) {
+      return NextResponse.json(
+        { error: 'HumanResource database table is unavailable (P2021); record was not persisted.' },
+        { status: 503 }
+      );
+    }
     return NextResponse.json({ error: 'Failed to create HR' }, { status: 500 });
   }
 }

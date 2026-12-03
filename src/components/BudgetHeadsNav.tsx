@@ -31,15 +31,7 @@ export default function BudgetHeadsNav() {
 
   React.useEffect(() => {
     setNavigatingTo(null);
-    // Immediately prefetch all 7 budget heads into client router cache
-    BUDGET_HEADS.forEach((tab) => {
-      if (tab.path !== pathname) {
-        try {
-          router.prefetch(tab.path);
-        } catch (_) {}
-      }
-    });
-  }, [pathname, router]);
+  }, [pathname]);
 
   const handleHoverPrefetch = (path: string) => {
     if (prefetchedBudgetRoutes.has(path) || path === pathname) return;
@@ -57,7 +49,7 @@ export default function BudgetHeadsNav() {
           <Link
             key={tab.path}
             href={tab.path}
-            prefetch={true}
+            prefetch={false}
             onClick={() => setNavigatingTo(tab.path)}
             onMouseEnter={() => handleHoverPrefetch(tab.path)}
             onTouchStart={() => handleHoverPrefetch(tab.path)}

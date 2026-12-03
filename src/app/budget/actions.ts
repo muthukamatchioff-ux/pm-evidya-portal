@@ -1,9 +1,13 @@
 'use server';
 
 import { cachedQuery, CACHE_TAGS, invalidateFinancialCaches } from '@/lib/dataCache';
-import { getCachedComponentByNo, getCachedBudgetComponentsResult } from '@/lib/portalCacheWarmers';
+import {
+  getCachedComponentByNo,
+  getCachedBudgetComponentsResult,
+  computeBudgetComponentMetricsList,
+} from '@/lib/portalCacheWarmers';
 
-import { prisma } from '@/lib/prisma';
+import { prisma, getFallbackMetadata } from '@/lib/prisma';
 import { revalidatePath } from 'next/cache';
 import { requireAuth, checkAuth, getEmail } from '@/lib/auth';
 import { logAudit } from '@/lib/audit';
@@ -43,42 +47,66 @@ export async function revalidateAllFinancialViews(annexurePath?: string) {
 }
 
 
-export async function getBudgetComponents(options?: { summaryOnly?: boolean }) {
+export interface BudgetComponentsProvenanceResult {
+  components: any[];
+  dataSource: 'database' | 'fallback';
+  isFallback: boolean;
+  reason?: string;
+  notice?: string;
+}
+
+export async function getBudgetComponentsWithProvenance(options?: {
+  summaryOnly?: boolean;
+}): Promise<BudgetComponentsProvenanceResult> {
   await requireAuth(['ADMIN', 'TEAM_MEMBER', 'VIEWER']);
   const isSummary = options?.summaryOnly ?? false;
   const cacheKey = isSummary ? 'budget_summary' : 'budget_full';
   const cached = budgetCache.get(cacheKey);
   if (cached && cached.expiry > Date.now()) {
-    return cached.data;
+    return {
+      components: cached.data,
+      dataSource: 'database',
+      isFallback: false,
+    };
   }
   try {
     // Only online components matching componentNo: { lte: 6 } are returned; Head 7 is offline-only
     const rawResult = await getCachedBudgetComponentsResult(isSummary);
+    const fallbackMeta = getFallbackMetadata(rawResult);
     const calculatedResult = (rawResult || []).filter((c: any) => c.componentNo <= 6);
-    budgetCache.set(cacheKey, { data: calculatedResult, expiry: Date.now() + BUDGET_CACHE_TTL });
-    return calculatedResult;
-  } catch (error) {
-    console.error('Failed to fetch budget components due to database connection error', error);
-    const fallbackResult = REAL_PM_EVIDYA_BUDGET_COMPONENTS.map((c: any) => {
-      let expenditure = 0;
-      if (c.componentNo === 1) c.annexureI?.forEach((a: any) => (expenditure += Number(a.totalExpenditure) || 0));
-      if (c.componentNo === 2) c.annexureII?.forEach((a: any) => (expenditure += Number(a.totalExpenditure) || 0));
-      if (c.componentNo === 3) c.annexureIII?.forEach((a: any) => (expenditure += Number(a.totalExpenditure) || 0));
-      if (c.componentNo === 4) c.annexureIV?.forEach((a: any) => (expenditure += Number(a.totalExpenditure) || 0));
-      if (c.componentNo === 5) c.annexureV?.forEach((a: any) => (expenditure += Number(a.totalExpenditure) || 0));
-      if (c.componentNo === 6) c.annexureVI?.forEach((a: any) => (expenditure += Number(a.totalExpenditure) || 0));
 
-      const unutilized = c.approvedBudget - expenditure;
-      const utilization = c.approvedBudget > 0 ? (expenditure / c.approvedBudget) * 100 : 0;
+    if (fallbackMeta?.isFallback) {
       return {
-        ...c,
-        expenditureIncurred: expenditure,
-        unutilizedBalance: unutilized,
-        utilizationPercent: utilization.toFixed(2),
+        components: calculatedResult,
+        dataSource: 'fallback',
+        isFallback: true,
+        reason: fallbackMeta.reason,
+        notice: `Fallback financial store active (${fallbackMeta.reason}): live PostgreSQL budget verification was unavailable; do not treat these figures as live DB records.`,
       };
-    });
-    return fallbackResult;
+    }
+
+    budgetCache.set(cacheKey, { data: calculatedResult, expiry: Date.now() + BUDGET_CACHE_TTL });
+    return {
+      components: calculatedResult,
+      dataSource: 'database',
+      isFallback: false,
+    };
+  } catch (error: any) {
+    console.error('Failed to fetch budget components due to database connection error', error);
+    const fallbackResult = computeBudgetComponentMetricsList(REAL_PM_EVIDYA_BUDGET_COMPONENTS, false);
+    return {
+      components: fallbackResult,
+      dataSource: 'fallback',
+      isFallback: true,
+      reason: String(error?.code || error?.message || 'DB_ERROR'),
+      notice: 'Fallback financial store active due to database connection error; do not treat these figures as verified live DB records.',
+    };
   }
+}
+
+export async function getBudgetComponents(options?: { summaryOnly?: boolean }) {
+  const result = await getBudgetComponentsWithProvenance(options);
+  return result.components;
 }
 
 export async function getDashboardKPIs(existingComponents?: any[]) {
@@ -114,6 +142,13 @@ export async function getDashboardKPIs(existingComponents?: any[]) {
   };
 }
 
+function assertPersistedDbWrite<T>(record: T, label: string): T {
+  if (!record || getFallbackMetadata(record)?.isFallback) {
+    throw new Error(`Database unavailable: ${label} could not be persisted to PostgreSQL.`);
+  }
+  return record;
+}
+
 export async function addAnnexureIEntry(data: any) {
   clearBudgetCache();
   const authCheck = await checkAuth(['ADMIN']);
@@ -124,27 +159,30 @@ export async function addAnnexureIEntry(data: any) {
   const total = honorarium + travelAllowance;
   
   try {
-    const entry = await prisma.annexureI.create({
-      data: {
-        budgetComponentId: data.budgetComponentId,
-        datePeriod: data.datePeriod || '',
-        expertName: data.expertName || '',
-        designation: data.designation || '',
-        activity: data.activity || 'Digital Content Development',
-        workingDays: Number(data.workingDays) || 0,
-        honorarium,
-        travelAllowance,
-        otherCharges: Number(data.otherCharges) || 0,
-        totalExpenditure: total,
-        utrNumber: data.utrNumber || '',
-        remarks: data.remarks || '',
-        tranType: data.tranType || '',
-        voucherNo: data.voucherNo || '',
-        narration: data.narration || '',
-        contentDuration: data.contentDuration || '',
-        verificationStatus: 'DRAFT',
-      }
-    });
+    const entry = assertPersistedDbWrite(
+      await prisma.annexureI.create({
+        data: {
+          budgetComponentId: data.budgetComponentId,
+          datePeriod: data.datePeriod || '',
+          expertName: data.expertName || '',
+          designation: data.designation || '',
+          activity: data.activity || 'Digital Content Development',
+          workingDays: Number(data.workingDays) || 0,
+          honorarium,
+          travelAllowance,
+          otherCharges: Number(data.otherCharges) || 0,
+          totalExpenditure: total,
+          utrNumber: data.utrNumber || '',
+          remarks: data.remarks || '',
+          tranType: data.tranType || '',
+          voucherNo: data.voucherNo || '',
+          narration: data.narration || '',
+          contentDuration: data.contentDuration || '',
+          verificationStatus: 'DRAFT',
+        }
+      }),
+      'Annexure-I entry'
+    );
     invalidateFinancialCaches('/budget/annexure-1');
     revalidateAllFinancialViews('/budget/annexure-1');
     return { success: true, data: entry };
@@ -181,10 +219,13 @@ export async function updateAnnexureIEntry(id: string, data: any) {
     if (data.narration !== undefined) updateData.narration = data.narration || '';
     if (data.contentDuration !== undefined) updateData.contentDuration = data.contentDuration || '';
 
-    const entry = await prisma.annexureI.update({
-      where: { id },
-      data: updateData
-    });
+    const entry = assertPersistedDbWrite(
+      await prisma.annexureI.update({
+        where: { id },
+        data: updateData
+      }),
+      'Annexure-I entry update'
+    );
     invalidateFinancialCaches('/budget/annexure-1');
     revalidateAllFinancialViews('/budget/annexure-1');
     return { success: true, data: entry };
@@ -199,9 +240,12 @@ export async function deleteAnnexureIEntry(id: string) {
   if (!authCheck.success) return authCheck;
 
   try {
-    const entry = await prisma.annexureI.delete({
-      where: { id }
-    });
+    const entry = assertPersistedDbWrite(
+      await prisma.annexureI.delete({
+        where: { id }
+      }),
+      'Annexure-I entry deletion'
+    );
 
     const userEmail = await getEmail();
     await logAudit({
@@ -228,9 +272,12 @@ export async function getComponent1Data() {
     return cached.data;
   }
   let comp = await getCachedComponentByNo(1);
+  const compFallbackMeta = getFallbackMetadata(comp);
+  let usedFallback = Boolean(compFallbackMeta?.isFallback);
 
   if (!comp || !comp.annexureI || comp.annexureI.length === 0) {
     comp = REAL_PM_EVIDYA_BUDGET_COMPONENTS.find(c => c.componentNo === 1) as any;
+    usedFallback = true;
   }
   if (!comp) return null;
 
@@ -239,11 +286,15 @@ export async function getComponent1Data() {
 
   const result = {
     ...comp,
+    isFallback: usedFallback,
+    dataSource: usedFallback ? 'fallback' : 'database',
     expenditureIncurred: expenditure,
     unutilizedBalance: comp.approvedBudget - expenditure,
     utilizationPercent: comp.approvedBudget > 0 ? ((expenditure / comp.approvedBudget) * 100).toFixed(2) : '0.00',
   };
-  budgetCache.set('comp_1', { data: result, expiry: Date.now() + BUDGET_CACHE_TTL });
+  if (!usedFallback) {
+    budgetCache.set('comp_1', { data: result, expiry: Date.now() + BUDGET_CACHE_TTL });
+  }
   return result;
 }
 
@@ -255,9 +306,11 @@ export async function getComponent2Data() {
     return cached.data;
   }
   let comp = await getCachedComponentByNo(2);
+  let usedFallback = Boolean(getFallbackMetadata(comp)?.isFallback);
 
   if (!comp || !comp.annexureII || comp.annexureII.length === 0) {
     comp = REAL_PM_EVIDYA_BUDGET_COMPONENTS.find(c => c.componentNo === 2) as any;
+    usedFallback = true;
   }
   if (!comp) return null;
 
@@ -265,11 +318,15 @@ export async function getComponent2Data() {
   (comp.annexureII || []).forEach((a: any) => expenditure += (Number(a.totalExpenditure) || 0));
   const result = {
     ...comp,
+    isFallback: usedFallback,
+    dataSource: usedFallback ? 'fallback' : 'database',
     expenditureIncurred: expenditure,
     unutilizedBalance: comp.approvedBudget - expenditure,
     utilizationPercent: comp.approvedBudget > 0 ? ((expenditure / comp.approvedBudget) * 100).toFixed(2) : '0.00'
   };
-  budgetCache.set('comp_2', { data: result, expiry: Date.now() + BUDGET_CACHE_TTL });
+  if (!usedFallback) {
+    budgetCache.set('comp_2', { data: result, expiry: Date.now() + BUDGET_CACHE_TTL });
+  }
   return result;
 }
 
@@ -301,7 +358,10 @@ export async function addAnnexureIIEntry(data: any) {
       verificationStatus: 'DRAFT',
     };
 
-    const entry = await prisma.annexureII.create({ data: createData });
+    const entry = assertPersistedDbWrite(
+      await prisma.annexureII.create({ data: createData }),
+      'Annexure-II entry'
+    );
 
     const userEmail = await getEmail();
     await logAudit({
@@ -348,10 +408,13 @@ export async function updateAnnexureIIEntry(id: string, data: any) {
     if (data.remarks !== undefined) updateData.remarks = data.remarks || '';
     if (data.trainingDates !== undefined) updateData.trainingDates = data.trainingDates || '30:07:2026 & 31:07:2026';
 
-    const entry = await prisma.annexureII.update({
-      where: { id },
-      data: updateData
-    });
+    const entry = assertPersistedDbWrite(
+      await prisma.annexureII.update({
+        where: { id },
+        data: updateData
+      }),
+      'Annexure-II entry update'
+    );
 
     const userEmail = await getEmail();
     await logAudit({
@@ -377,9 +440,12 @@ export async function deleteAnnexureIIEntry(id: string) {
   if (!authCheck.success) return authCheck;
 
   try {
-    const entry = await prisma.annexureII.delete({
-      where: { id }
-    });
+    const entry = assertPersistedDbWrite(
+      await prisma.annexureII.delete({
+        where: { id }
+      }),
+      'Annexure-II entry deletion'
+    );
 
     const userEmail = await getEmail();
     await logAudit({
@@ -407,16 +473,20 @@ export async function getComponent3Data() {
     return cached.data;
   }
   let comp = await getCachedComponentByNo(3);
+  let usedFallback = Boolean(getFallbackMetadata(comp)?.isFallback);
 
   if (!comp || !comp.annexureIII || comp.annexureIII.length === 0) {
     comp = REAL_PM_EVIDYA_BUDGET_COMPONENTS.find(c => c.componentNo === 3) as any;
+    usedFallback = true;
   }
   if (!comp) return null;
 
   let expenditure = 0;
   (comp.annexureIII || []).forEach((a: any) => expenditure += (Number(a.totalExpenditure) || 0));
-  const result = { ...comp, expenditureIncurred: expenditure, unutilizedBalance: comp.approvedBudget - expenditure, utilizationPercent: comp.approvedBudget > 0 ? ((expenditure / comp.approvedBudget) * 100).toFixed(2) : '0.00' };
-  budgetCache.set('comp_3', { data: result, expiry: Date.now() + BUDGET_CACHE_TTL });
+  const result = { ...comp, isFallback: usedFallback, dataSource: usedFallback ? 'fallback' : 'database', expenditureIncurred: expenditure, unutilizedBalance: comp.approvedBudget - expenditure, utilizationPercent: comp.approvedBudget > 0 ? ((expenditure / comp.approvedBudget) * 100).toFixed(2) : '0.00' };
+  if (!usedFallback) {
+    budgetCache.set('comp_3', { data: result, expiry: Date.now() + BUDGET_CACHE_TTL });
+  }
   return result;
 }
 export async function addAnnexureIIIEntry(data: any) {
@@ -448,7 +518,10 @@ export async function addAnnexureIIIEntry(data: any) {
       verificationStatus: 'DRAFT',
     };
 
-    const entry = await prisma.annexureIII.create({ data: createData });
+    const entry = assertPersistedDbWrite(
+      await prisma.annexureIII.create({ data: createData }),
+      'Annexure-III entry'
+    );
 
     const userEmail = await getEmail();
     await logAudit({
@@ -650,9 +723,11 @@ export async function getComponent4Data() {
     return cached.data;
   }
   let comp = await getCachedComponentByNo(4);
+  let usedFallback = Boolean(getFallbackMetadata(comp)?.isFallback);
 
   if (!comp || !comp.annexureIV || comp.annexureIV.length === 0) {
     comp = REAL_PM_EVIDYA_BUDGET_COMPONENTS.find(c => c.componentNo === 4) as any;
+    usedFallback = true;
   }
   if (!comp) return null;
 
@@ -682,13 +757,17 @@ export async function getComponent4Data() {
   const roundedExp = Math.round(expenditure * 100) / 100;
   const result = {
     ...comp,
+    isFallback: usedFallback,
+    dataSource: usedFallback ? 'fallback' : 'database',
     annexureIV: mappedAnnexureIV,
     expenditureIncurred: roundedExp,
     unutilizedBalance: comp.approvedBudget - roundedExp,
     utilizationPercent: comp.approvedBudget > 0 ? ((roundedExp / comp.approvedBudget) * 100).toFixed(2) : '0.00'
   };
 
-  budgetCache.set('comp_4', { data: result, expiry: Date.now() + BUDGET_CACHE_TTL });
+  if (!usedFallback) {
+    budgetCache.set('comp_4', { data: result, expiry: Date.now() + BUDGET_CACHE_TTL });
+  }
   return result;
 }
 
@@ -710,9 +789,12 @@ export async function addAnnexureIVEntry(data: any) {
       };
     }
 
-    const entry = await prisma.annexureIV.create({
-      data: validation.sanitized
-    });
+    const entry = assertPersistedDbWrite(
+      await prisma.annexureIV.create({
+        data: validation.sanitized
+      }),
+      'Annexure-IV entry'
+    );
 
     invalidateFinancialCaches('/budget/annexure-4');
     revalidateAllFinancialViews('/budget/annexure-4');
@@ -737,9 +819,11 @@ export async function getComponent5Data() {
     return cached.data;
   }
   let comp = await getCachedComponentByNo(5);
+  let usedFallback = Boolean(getFallbackMetadata(comp)?.isFallback);
 
   if (!comp) {
     comp = REAL_PM_EVIDYA_BUDGET_COMPONENTS.find(c => c.componentNo === 5) as any;
+    usedFallback = true;
   }
   if (!comp) return null;
 
@@ -747,11 +831,15 @@ export async function getComponent5Data() {
   (comp.annexureV || []).forEach((a: any) => expenditure += (Number(a.totalExpenditure) || 0));
   const result = {
     ...comp,
+    isFallback: usedFallback,
+    dataSource: usedFallback ? 'fallback' : 'database',
     expenditureIncurred: expenditure,
     unutilizedBalance: comp.approvedBudget - expenditure,
     utilizationPercent: comp.approvedBudget > 0 ? ((expenditure / comp.approvedBudget) * 100).toFixed(2) : '0.00'
   };
-  budgetCache.set('comp_5', { data: result, expiry: Date.now() + BUDGET_CACHE_TTL });
+  if (!usedFallback) {
+    budgetCache.set('comp_5', { data: result, expiry: Date.now() + BUDGET_CACHE_TTL });
+  }
   return result;
 }
 export async function addAnnexureVEntry(data: any) {
@@ -760,7 +848,10 @@ export async function addAnnexureVEntry(data: any) {
     const authCheck = await checkAuth(['ADMIN']);
     if (!authCheck.success) return authCheck;
     const total = (Number(data.quantity) || 0) * (Number(data.unitCost) || 0) + (Number(data.installationCost) || 0) + (Number(data.transportation) || 0) + (Number(data.otherCharges) || 0);
-    const entry = await prisma.annexureV.create({ data: { ...data, totalExpenditure: total } });
+    const entry = assertPersistedDbWrite(
+      await prisma.annexureV.create({ data: { ...data, totalExpenditure: total } }),
+      'Annexure-V entry'
+    );
     invalidateFinancialCaches('/budget/annexure-5');
     revalidateAllFinancialViews('/budget/annexure-5');
     return { success: true, data: entry };
@@ -778,16 +869,20 @@ export async function getComponent6Data() {
     return cached.data;
   }
   let comp = await getCachedComponentByNo(6);
+  let usedFallback = Boolean(getFallbackMetadata(comp)?.isFallback);
 
   if (!comp || !comp.annexureVI || comp.annexureVI.length === 0) {
     comp = REAL_PM_EVIDYA_BUDGET_COMPONENTS.find(c => c.componentNo === 6) as any;
+    usedFallback = true;
   }
   if (!comp) return null;
 
   let expenditure = 0;
   (comp.annexureVI || []).forEach((a: any) => expenditure += (Number(a.totalExpenditure) || 0));
-  const result = { ...comp, expenditureIncurred: expenditure, unutilizedBalance: comp.approvedBudget - expenditure, utilizationPercent: comp.approvedBudget > 0 ? ((expenditure / comp.approvedBudget) * 100).toFixed(2) : '0.00' };
-  budgetCache.set('comp_6', { data: result, expiry: Date.now() + BUDGET_CACHE_TTL });
+  const result = { ...comp, isFallback: usedFallback, dataSource: usedFallback ? 'fallback' : 'database', expenditureIncurred: expenditure, unutilizedBalance: comp.approvedBudget - expenditure, utilizationPercent: comp.approvedBudget > 0 ? ((expenditure / comp.approvedBudget) * 100).toFixed(2) : '0.00' };
+  if (!usedFallback) {
+    budgetCache.set('comp_6', { data: result, expiry: Date.now() + BUDGET_CACHE_TTL });
+  }
   return result;
 }
 export async function addAnnexureVIEntry(data: any) {
@@ -799,22 +894,25 @@ export async function addAnnexureVIEntry(data: any) {
   const total = amount + tax;
 
   try {
-    const entry = await prisma.annexureVI.create({
-      data: {
-        budgetComponentId: data.budgetComponentId,
-        datePeriod: data.datePeriod || '',
-        platform: data.platform || '',
-        campaignDesc: data.campaignDesc || '',
-        serviceProvider: data.serviceProvider || '',
-        campaignType: data.campaignType || '',
-        amount,
-        tax,
-        totalExpenditure: total,
-        utrNumber: data.utrNumber || '',
-        remarks: data.remarks || '',
-        verificationStatus: 'DRAFT',
-      }
-    });
+    const entry = assertPersistedDbWrite(
+      await prisma.annexureVI.create({
+        data: {
+          budgetComponentId: data.budgetComponentId,
+          datePeriod: data.datePeriod || '',
+          platform: data.platform || '',
+          campaignDesc: data.campaignDesc || '',
+          serviceProvider: data.serviceProvider || '',
+          campaignType: data.campaignType || '',
+          amount,
+          tax,
+          totalExpenditure: total,
+          utrNumber: data.utrNumber || '',
+          remarks: data.remarks || '',
+          verificationStatus: 'DRAFT',
+        }
+      }),
+      'Annexure-VI entry'
+    );
 
     const userEmail = await getEmail();
     await logAudit({
@@ -861,7 +959,10 @@ export async function updateAnnexureIIIEntry(id: string, data: any) {
       remarks: data.remarks ? String(data.remarks) : null,
     };
 
-    const entry = await prisma.annexureIII.update({ where: { id }, data: updateData });
+    const entry = assertPersistedDbWrite(
+      await prisma.annexureIII.update({ where: { id }, data: updateData }),
+      'Annexure-III entry update'
+    );
 
     const userEmail = await getEmail();
     await logAudit({
@@ -892,7 +993,11 @@ export async function deleteAnnexureIIIEntry(id: string) {
       return { success: false, error: 'Entry not found' };
     }
 
-    await prisma.annexureIII.delete({ where: { id } });
+    const deletedEntry = assertPersistedDbWrite(
+      await prisma.annexureIII.delete({ where: { id } }),
+      'Annexure-III entry deletion'
+    );
+    void deletedEntry;
 
     const userEmail = await getEmail();
     await logAudit({
@@ -957,10 +1062,13 @@ export async function updateAnnexureIVEntry(id: string, data: any) {
       updateInput.coaName = updateInput.coaName || 'Archive, Cloud Storage & Data Repository';
     }
 
-    const entry = await prisma.annexureIV.update({
-      where: { id },
-      data: updateInput
-    });
+    const entry = assertPersistedDbWrite(
+      await prisma.annexureIV.update({
+        where: { id },
+        data: updateInput
+      }),
+      'Annexure-IV entry update'
+    );
 
     const c4Item = REAL_PM_EVIDYA_BUDGET_COMPONENTS[3]?.annexureIV?.find((x: any) => x.id === id);
     if (c4Item) {
@@ -999,7 +1107,10 @@ export async function deleteAnnexureIVEntry(id: string) {
       return { success: false, error: 'Protected record: Baseline record ann4_nic_01 cannot be deleted.' };
     }
 
-    await prisma.annexureIV.delete({ where: { id } });
+    assertPersistedDbWrite(
+      await prisma.annexureIV.delete({ where: { id } }),
+      'Annexure-IV entry deletion'
+    );
 
     const userEmail = await getEmail();
     await logAudit({
@@ -1025,7 +1136,10 @@ export async function updateAnnexureVEntry(id: string, data: any) {
     const authCheck = await checkAuth(['ADMIN']);
     if (!authCheck.success) return authCheck;
     const total = (Number(data.quantity) || 0) * (Number(data.unitCost) || 0) + (Number(data.installationCost) || 0) + (Number(data.transportation) || 0) + (Number(data.otherCharges) || 0);
-    const entry = await prisma.annexureV.update({ where: { id }, data: { ...data, totalExpenditure: total } });
+    const entry = assertPersistedDbWrite(
+      await prisma.annexureV.update({ where: { id }, data: { ...data, totalExpenditure: total } }),
+      'Annexure-V entry update'
+    );
     invalidateFinancialCaches('/budget/annexure-5');
     revalidateAllFinancialViews('/budget/annexure-5');
     return { success: true, data: entry };
@@ -1041,11 +1155,10 @@ export async function deleteAnnexureVEntry(id: string) {
     const authCheck = await checkAuth(['ADMIN']);
     if (!authCheck.success) return authCheck;
 
-    try {
-      await prisma.annexureV.delete({ where: { id } });
-    } catch (e: any) {
-      console.warn('[Annexure V delete] Prisma delete for ' + id + ':', e.message);
-    }
+    assertPersistedDbWrite(
+      await prisma.annexureV.delete({ where: { id } }),
+      'Annexure-V entry deletion'
+    );
 
     if (REAL_PM_EVIDYA_BUDGET_COMPONENTS[4]?.annexureV) {
       REAL_PM_EVIDYA_BUDGET_COMPONENTS[4].annexureV = REAL_PM_EVIDYA_BUDGET_COMPONENTS[4].annexureV.filter((x: any) => x.id !== id);
@@ -1096,10 +1209,13 @@ export async function updateAnnexureVIEntry(id: string, data: any) {
     if (data.utrNumber !== undefined) updateData.utrNumber = data.utrNumber || '';
     if (data.remarks !== undefined) updateData.remarks = data.remarks || '';
 
-    const entry = await prisma.annexureVI.update({
-      where: { id },
-      data: updateData
-    });
+    const entry = assertPersistedDbWrite(
+      await prisma.annexureVI.update({
+        where: { id },
+        data: updateData
+      }),
+      'Annexure-VI entry update'
+    );
 
     const userEmail = await getEmail();
     await logAudit({
@@ -1125,7 +1241,10 @@ export async function deleteAnnexureVIEntry(id: string) {
   if (!authCheck.success) return authCheck;
 
   try {
-    const entry = await prisma.annexureVI.delete({ where: { id } });
+    const entry = assertPersistedDbWrite(
+      await prisma.annexureVI.delete({ where: { id } }),
+      'Annexure-VI entry deletion'
+    );
 
     const userEmail = await getEmail();
     await logAudit({
@@ -1167,10 +1286,13 @@ export async function updateComponentBudget(id: string, approvedBudget: number) 
   }
 
   try {
-    const updated = await prisma.budgetComponent.update({
-      where: { id },
-      data: { approvedBudget: numBudget }
-    });
+    const updated = assertPersistedDbWrite(
+      await prisma.budgetComponent.update({
+        where: { id },
+        data: { approvedBudget: numBudget }
+      }),
+      'Sanctioned Budget update'
+    );
 
     // Sync in-memory fallback
     const fallbackComp = REAL_PM_EVIDYA_BUDGET_COMPONENTS.find(c => c.id === id || c.componentNo === updated?.componentNo);

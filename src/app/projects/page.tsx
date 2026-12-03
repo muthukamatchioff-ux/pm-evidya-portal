@@ -1,23 +1,28 @@
 import React from 'react';
 import { prisma } from '@/lib/prisma';
+import { fetchModelRecordsSafely } from '@/lib/dbResilience';
 import styles from './projects.module.css';
 import ProjectsTable from './ProjectsTable';
 
+export const dynamic = 'force-dynamic';
+
 export default async function ProjectsPage() {
-  // Fetch projects with their relations
-  const projects = await prisma.project.findMany({
-    include: {
-      trade: true,
-      language: true,
-      status: true,
-      _count: {
-        select: { documents: true, modules: true }
+  // Fetch projects with provenance tracking (handles missing table / fallback safely)
+  const projectResult = await fetchModelRecordsSafely('Project', () =>
+    prisma.project.findMany({
+      include: {
+        trade: true,
+        language: true,
+        status: true,
+        _count: {
+          select: { documents: true, modules: true }
+        }
+      },
+      orderBy: {
+        updatedAt: 'desc'
       }
-    },
-    orderBy: {
-      updatedAt: 'desc'
-    }
-  });
+    })
+  );
 
   return (
     <div className={styles.container}>
@@ -29,7 +34,15 @@ export default async function ProjectsPage() {
       </div>
       
       <div className={styles.card}>
-        <ProjectsTable projects={projects} />
+        <ProjectsTable
+          projects={projectResult.records}
+          dataSource={{
+            source: projectResult.dataSource,
+            isFallback: projectResult.isFallback,
+            reason: projectResult.reason,
+            notice: projectResult.notice
+          }}
+        />
       </div>
     </div>
   );

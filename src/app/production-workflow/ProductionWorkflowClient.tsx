@@ -2172,6 +2172,22 @@ export default function ProductionWorkflowClient({
                 All notification triggers for Cameraman assignment, Ready-for-Editor alerts, Editor assignment, and Publication are durably logged here.
               </div>
 
+              {data.notificationLogStatus && !data.notificationLogStatus.available && (
+                <div style={{
+                  padding: '10px 12px',
+                  marginBottom: '10px',
+                  borderRadius: '6px',
+                  backgroundColor: '#fffbeb',
+                  border: '1px solid #fcd34d',
+                  color: '#92400e',
+                  fontSize: '12.5px',
+                  fontWeight: 500
+                }}>
+                  <strong>Notification Outbox {data.notificationLogStatus.status}:</strong>{' '}
+                  {data.notificationLogStatus.notice || 'Notification logs are currently unavailable and were not loaded from the database.'}
+                </div>
+              )}
+
               <div style={{ maxHeight: '350px', overflowY: 'auto', border: '1px solid #e2e8f0', borderRadius: '6px' }}>
                 <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: '12px' }}>
                   <thead style={{ background: '#f8fafc', borderBottom: '1px solid #e2e8f0' }}>

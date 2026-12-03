@@ -14,6 +14,14 @@ import {
   getCanonicalAnnexureIII
 } from './fallbackData';
 import { TRACKER_SOURCE_RECORDS } from './trackerInitialData';
+import {
+  isConnectionDrop,
+  isNonTransientSqlOrSchemaError,
+  markFallbackResult,
+  getFallbackMetadata,
+} from './dbResilience';
+
+export { isConnectionDrop, getFallbackMetadata };
 
 const globalForPrisma = global as unknown as {
   prisma: any;
@@ -417,14 +425,26 @@ const getDbUrl = () => {
 // IN-MEMORY & DISK PERSISTENT DISPATCHER (NO RESET, 100% PERSISTENT)
 // =========================================================================
 
-function handleMemoryFallback(model: string, operation: string, args: any): any {
+function handleMemoryFallback(
+  model: string,
+  operation: string,
+  args: any,
+  fallbackReason: string = 'LIVESTORE_FALLBACK'
+): any {
   // =======================================================================
   // BUDGET COMPONENT
   // =======================================================================
   if (model === 'BudgetComponent') {
     if (operation === 'findMany') {
       liveStore.budgetComponents.forEach(computeComponentMetrics);
-      return liveStore.budgetComponents;
+      return markFallbackResult([...liveStore.budgetComponents], {
+        isFallback: true,
+        source: 'livestore_fallback',
+        model,
+        operation,
+        reason: fallbackReason,
+        timestamp: new Date().toISOString(),
+      });
     }
     if (operation === 'update') {
       const compNo = args?.where?.componentNo;
@@ -911,11 +931,25 @@ function handleMemoryFallback(model: string, operation: string, args: any): any 
   }
 
   if (model === 'Project' && operation === 'findMany') {
-    return REAL_PM_EVIDYA_PROJECTS;
+    return markFallbackResult([...REAL_PM_EVIDYA_PROJECTS], {
+      isFallback: true,
+      source: 'livestore_fallback',
+      model,
+      operation,
+      reason: fallbackReason,
+      timestamp: new Date().toISOString(),
+    });
   }
 
   if (model === 'ProductionRecord' && operation === 'findMany') {
-    return REAL_PM_EVIDYA_PRODUCTION_RECORDS;
+    return markFallbackResult([...REAL_PM_EVIDYA_PRODUCTION_RECORDS], {
+      isFallback: true,
+      source: 'livestore_fallback',
+      model,
+      operation,
+      reason: fallbackReason,
+      timestamp: new Date().toISOString(),
+    });
   }
 
   // =======================================================================
@@ -1707,7 +1741,16 @@ function handleMemoryFallback(model: string, operation: string, args: any): any 
   }
 
   // Safe fallback primitives
-  if (operation === 'findMany') return [];
+  if (operation === 'findMany') {
+    return markFallbackResult([], {
+      isFallback: true,
+      source: 'livestore_fallback',
+      model,
+      operation,
+      reason: fallbackReason,
+      timestamp: new Date().toISOString(),
+    });
+  }
   if (operation === 'findUnique' || operation === 'findFirst') return null;
   if (operation === 'count') return 0;
   if (operation === 'aggregate') return { _sum: {}, _avg: {}, _count: {}, _min: {}, _max: {} };
@@ -1753,7 +1796,18 @@ const createPrismaClient = () => {
       $allModels: {
         async $allOperations({ operation, model, args, query }) {
           if (isDummyOrLocal) {
-            return handleMemoryFallback(model, operation, args);
+            const fbResult = handleMemoryFallback(model, operation, args, 'LOCAL_OR_DUMMY_DB');
+            if (fbResult && typeof fbResult === 'object') {
+              markFallbackResult(fbResult, {
+                isFallback: true,
+                source: 'livestore_fallback',
+                model,
+                operation,
+                reason: 'LOCAL_OR_DUMMY_DB',
+                timestamp: new Date().toISOString(),
+              });
+            }
+            return fbResult;
           }
 
           try {
@@ -1765,21 +1819,14 @@ const createPrismaClient = () => {
                 const dualWriteArgs = operation === 'create' && resObj && resObj.id
                   ? { ...args, data: { ...args?.data, id: resObj.id } }
                   : args;
-                handleMemoryFallback(model, operation, dualWriteArgs);
+                handleMemoryFallback(model, operation, dualWriteArgs, 'DUAL_WRITE_SYNC');
               } catch (_) {}
             }
             return result;
           } catch (error: any) {
             // Neon connection auto-reconnect retry on dropped idle socket, pool timeout, or compute wake-up
-            const isConnectionDrop =
-              error?.code === 'P1001' ||
-              error?.code === 'P1012' ||
-              error?.code === 'P2024' ||
-              error?.message?.includes('database connection') ||
-              error?.message?.includes('connection closed') ||
-              error?.message?.includes('Connection terminated') ||
-              error?.message?.includes('socket') ||
-              error?.message?.includes('ECONNRESET');
+            // Avoid retrying non-transient SQL/schema errors (e.g., P2021, P2022, 42P01).
+            const transientDrop = isConnectionDrop(error);
 
             // Prevent non-idempotent duplicate creation on connection drops
             const isIdempotentOperation =
@@ -1791,25 +1838,20 @@ const createPrismaClient = () => {
               operation === 'update' ||
               operation === 'upsert';
 
-            if (isConnectionDrop && isIdempotentOperation) {
+            let activeError: any = error;
+            if (transientDrop && isIdempotentOperation) {
               // Retry up to 2 times with progressive backoff: 300ms, then 1000ms
               for (const delay of [300, 1000]) {
                 try {
                   await new Promise(r => setTimeout(r, delay));
                   const retryResult = await query(args);
                   if (operation === 'update' || operation === 'upsert') {
-                    try { handleMemoryFallback(model, operation, args); } catch (_) {}
+                    try { handleMemoryFallback(model, operation, args, 'DUAL_WRITE_SYNC'); } catch (_) {}
                   }
                   return retryResult;
                 } catch (retryErr: any) {
-                  const isStillConnErr =
-                    retryErr?.code === 'P1001' ||
-                    retryErr?.code === 'P1012' ||
-                    retryErr?.code === 'P2024' ||
-                    retryErr?.message?.includes('connection') ||
-                    retryErr?.message?.includes('socket') ||
-                    retryErr?.message?.includes('ECONNRESET');
-                  if (!isStillConnErr) {
+                  activeError = retryErr;
+                  if (isNonTransientSqlOrSchemaError(retryErr) || !isConnectionDrop(retryErr)) {
                     break;
                   }
                 }
@@ -1817,21 +1859,40 @@ const createPrismaClient = () => {
             }
 
             if (
-              error?.name === 'PrismaClientInitializationError' ||
-              error?.name === 'PrismaClientKnownRequestError' ||
-              error?.name === 'PrismaClientUnknownRequestError' ||
-              error?.message?.includes('database connection') ||
-              error?.message?.includes('datasource') ||
-              error?.message?.includes('does not exist') ||
-              error?.code === 'P1001' ||
-              error?.code === 'P1012' ||
-              error?.code === 'P2021' ||
-              error?.code === 'P2022'
+              activeError?.code !== 'P2002' &&
+              activeError?.code !== 'P2003' &&
+              activeError?.code !== 'P2025' &&
+              (
+                activeError?.name === 'PrismaClientInitializationError' ||
+                activeError?.name === 'PrismaClientKnownRequestError' ||
+                activeError?.name === 'PrismaClientUnknownRequestError' ||
+                activeError?.message?.includes('database connection') ||
+                activeError?.message?.includes('datasource') ||
+                activeError?.message?.includes('does not exist') ||
+                activeError?.code === 'P1001' ||
+                activeError?.code === 'P1012' ||
+                activeError?.code === 'P1017' ||
+                activeError?.code === 'P2021' ||
+                activeError?.code === 'P2022' ||
+                isConnectionDrop(activeError)
+              )
             ) {
-              console.log(`[Prisma Intercepted] DB query for ${model}.${operation} served by disk-persistent live store (${error?.code || error?.message})`);
-              return handleMemoryFallback(model, operation, args);
+              const fallbackReason = String(activeError?.code || activeError?.name || activeError?.message || 'DB_FALLBACK');
+              console.log(`[Prisma Intercepted] DB query for ${model}.${operation} served by disk-persistent live store (${activeError?.code || activeError?.message})`);
+              const fbResult = handleMemoryFallback(model, operation, args, fallbackReason);
+              if (fbResult && typeof fbResult === 'object') {
+                markFallbackResult(fbResult, {
+                  isFallback: true,
+                  source: 'livestore_fallback',
+                  model,
+                  operation,
+                  reason: fallbackReason,
+                  timestamp: new Date().toISOString(),
+                });
+              }
+              return fbResult;
             }
-            throw error;
+            throw activeError;
           }
         },
       },
@@ -1853,6 +1914,24 @@ const createPrismaClient = () => {
       try {
         return await originalTransaction(arg);
       } catch (err: any) {
+        const shouldFallbackTx =
+          err?.code !== 'P2002' &&
+          err?.code !== 'P2003' &&
+          err?.code !== 'P2025' &&
+          err?.code !== '23505' &&
+          err?.code !== '23503' &&
+          (
+            err?.name === 'PrismaClientInitializationError' ||
+            err?.code === 'P1001' ||
+            err?.code === 'P1012' ||
+            err?.code === 'P1017' ||
+            err?.code === 'P2021' ||
+            err?.code === 'P2022' ||
+            isConnectionDrop(err)
+          );
+        if (!shouldFallbackTx) {
+          throw err;
+        }
         if (typeof arg === 'function') {
           return await arg(extendedPrisma);
         }

@@ -1,7 +1,10 @@
 import React from 'react';
 import Link from 'next/link';
 import { prisma } from '@/lib/prisma';
+import { fetchModelRecordsSafely } from '@/lib/dbResilience';
 import styles from '../projects/projects.module.css'; // Reusing table styles for consistency
+
+export const dynamic = 'force-dynamic';
 
 export const metadata = {
   title: 'Legacy Data Repository | PM e-Vidya'
@@ -12,17 +15,20 @@ import { requireAuth, getRole } from '@/lib/auth';
 export default async function LegacyDataPage() {
   await requireAuth(['ADMIN', 'HIGHER_OFFICIAL_VIEWER']);
   const role = await getRole();
-  const legacyRecords = await prisma.legacyRecord.findMany({
-    take: 50,
-    include: {
-      batch: true
-    },
-    orderBy: {
-      batch: {
-        importDate: 'desc'
+  const legacyResult = await fetchModelRecordsSafely('LegacyRecord', () =>
+    prisma.legacyRecord.findMany({
+      take: 50,
+      include: {
+        batch: true
+      },
+      orderBy: {
+        batch: {
+          importDate: 'desc'
+        }
       }
-    }
-  });
+    })
+  );
+  const legacyRecords = legacyResult.records;
 
   return (
     <div className={styles.container}>
@@ -34,6 +40,27 @@ export default async function LegacyDataPage() {
           </Link>
         )}
       </div>
+
+      {legacyResult.isFallback && (
+        <div
+          role="status"
+          style={{
+            marginBottom: '16px',
+            padding: '10px 14px',
+            borderRadius: '8px',
+            backgroundColor: '#fffbeb',
+            border: '1px solid #fcd34d',
+            color: '#92400e',
+            fontSize: '13px',
+            fontWeight: 500
+          }}
+        >
+          <strong>
+            {legacyResult.dataSource === 'livestore_fallback' ? 'LiveStore Fallback Active:' : 'Legacy Table Unavailable:'}
+          </strong>{' '}
+          {legacyResult.notice || 'LegacyRecord table is unavailable or in fallback mode; empty list does not indicate verified zero DB rows.'}
+        </div>
+      )}
 
       <div className={styles.card}>
         <div className={styles.controls} style={{ padding: '16px' }}>

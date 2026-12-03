@@ -15,6 +15,7 @@ import {
   getCachedBudgetComponentsWithAnnexures,
 } from '@/lib/budgetMasterService';
 import { getAuthoritativeVideoLibrary, formatDurationSeconds, BundledVideoItem } from '@/lib/videoCatalogService';
+import { getFallbackMetadata } from '@/lib/dbResilience';
 
 export interface NcertColumnMeta {
   index: number;
@@ -228,6 +229,9 @@ export interface NcertReportData {
   exceptionAudits: ExceptionAuditItem[];
   allVouchers: VerifiedLedgerVoucher[];
   allVideos: VideoDetailItem[];
+  dataSource?: 'database' | 'fallback';
+  isFallback?: boolean;
+  fallbackReason?: string;
 }
 
 // -----------------------------------------------------------------------------
@@ -536,11 +540,19 @@ export async function getNcertReportData(options?: {
   const accountingBasis = options?.accountingBasis || 'full_consolidated';
 
   // Parallelize shared-cached fetches: authoritative budgets, vouchers, and video catalog
-  const [budgetMaster, liveDbVouchers, allVideos] = await Promise.all([
+  const [budgetMaster, liveDbVouchers, allVideos, videoLibraryRaw] = await Promise.all([
     getAuthoritativeSanctionedBudgets(),
     fetchLiveNcertVouchers(),
     getVideosFromDatabase(),
+    getAuthoritativeVideoLibrary().catch(() => null),
   ]);
+  const usedVoucherFallback = liveDbVouchers.length === 0;
+  const videoFallbackMeta = getFallbackMetadata(videoLibraryRaw);
+  const ncertIsFallback = Boolean(budgetMaster.isFallback || usedVoucherFallback || videoFallbackMeta?.isFallback);
+  const ncertFallbackReason =
+    budgetMaster.fallbackReason ||
+    (usedVoucherFallback ? 'FALLBACK_VOUCHERS' : undefined) ||
+    videoFallbackMeta?.reason;
 
   // Budget allocations: dynamically populated from canonical Budget Master
   const allocations = {
@@ -1060,6 +1072,9 @@ export async function getNcertReportData(options?: {
     exceptionAudits,
     allVouchers,
     allVideos,
+    dataSource: ncertIsFallback ? 'fallback' : 'database',
+    isFallback: ncertIsFallback,
+    ...(ncertFallbackReason ? { fallbackReason: ncertFallbackReason } : {}),
   };
 }
 

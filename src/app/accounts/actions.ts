@@ -1,6 +1,6 @@
 'use server';
 
-import { prisma } from '@/lib/prisma';
+import { prisma, getFallbackMetadata } from '@/lib/prisma';
 import { revalidatePath } from 'next/cache';
 import { requireAuth, checkAuth, getEmail } from '@/lib/auth';
 import { logAudit } from '@/lib/audit';
@@ -11,6 +11,9 @@ export async function updatePaymentStatus(paymentId: string, status: string, utr
     const authCheck = await checkAuth(['ADMIN']);
   if (!authCheck.success) return authCheck;
     const previous = await prisma.payment.findUnique({ where: { id: paymentId } });
+    if (getFallbackMetadata(previous)?.isFallback) {
+      return { success: false, error: 'Database unavailable: payment record could not be verified.' };
+    }
     if (!previous) throw new Error('Payment not found');
 
     const updateData: any = { status };
@@ -20,10 +23,13 @@ export async function updatePaymentStatus(paymentId: string, status: string, utr
       updateData.paymentDate = new Date();
     }
 
-    await prisma.payment.update({
+    const updated = await prisma.payment.update({
       where: { id: paymentId },
       data: updateData
     });
+    if (!updated || getFallbackMetadata(updated)?.isFallback) {
+      return { success: false, error: 'Database unavailable: payment status was not saved to PostgreSQL.' };
+    }
 
     const userEmail = await getEmail();
     await logAudit({

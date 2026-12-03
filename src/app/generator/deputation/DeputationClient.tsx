@@ -23,6 +23,8 @@ interface DeputationClientProps {
   initialWorkEntries: any[];
   userRole?: string;
   preselectedEpicId?: string;
+  isFallback?: boolean;
+  dataSourceNotice?: string;
 }
 
 function numberToWords(num: number): string {
@@ -140,7 +142,9 @@ function extractSavedParams(
 export default function DeputationClient({
   initialWorkEntries,
   userRole = 'ADMIN',
-  preselectedEpicId
+  preselectedEpicId,
+  isFallback = false,
+  dataSourceNotice
 }: DeputationClientProps) {
   const router = useRouter();
   const isReadOnly = userRole === 'VIEWER' || userRole === 'HIGHER_OFFICIAL_VIEWER';
@@ -852,6 +856,26 @@ export default function DeputationClient({
         }}>
           <span>{toastMessage.type === 'success' ? '✅' : toastMessage.type === 'error' ? '⚠️' : 'ℹ️'}</span>
           <span>{toastMessage.text}</span>
+        </div>
+      )}
+
+      {/* Fallback / Provenance Banner */}
+      {(isFallback || dataSourceNotice) && (
+        <div
+          role="status"
+          style={{
+            marginBottom: '12px',
+            padding: '10px 14px',
+            borderRadius: '8px',
+            border: `1px solid ${isFallback ? '#f59e0b' : '#93c5fd'}`,
+            background: isFallback ? '#fffbeb' : '#eff6ff',
+            color: isFallback ? '#92400e' : '#1e40af',
+            fontSize: '13px',
+            fontWeight: 600,
+          }}
+        >
+          {isFallback ? '⚠️ Fallback Data Active: ' : 'ℹ️ Data Notice: '}
+          {dataSourceNotice || 'Displayed records are currently served from fallback storage while PostgreSQL is unavailable.'}
         </div>
       )}
 

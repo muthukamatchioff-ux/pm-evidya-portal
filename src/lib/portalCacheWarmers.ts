@@ -1,4 +1,5 @@
-import { prisma } from './prisma';
+import { prisma, getFallbackMetadata } from './prisma';
+import { markFallbackResult } from './dbResilience';
 import { cachedQuery, CACHE_TAGS } from './dataCache';
 import {
   getAuthoritativeSanctionedBudgets,
@@ -8,11 +9,51 @@ import { REAL_PM_EVIDYA_BUDGET_COMPONENTS } from './fallbackData';
 import { getAuthoritativeVideoLibrary } from './videoCatalogService';
 import { findSmeContact } from './smeContacts';
 
-/**
- * Shared Cross-Lambda Budget Components Loader (`summaryOnly` or full annexures).
- * Reused by Dashboard, Budget Master, Reports, and `/api/warmup`.
- */
-export const getCachedBudgetComponentsResult = cachedQuery(
+class BudgetFallbackSentinelError extends Error {
+  reason: string;
+  constructor(reason: string) {
+    super(`BUDGET_FALLBACK:${reason}`);
+    this.name = 'BudgetFallbackSentinelError';
+    this.reason = reason;
+  }
+}
+
+export function computeBudgetComponentMetricsList(components: any[], applyC4Fallback: boolean = false) {
+  return components.map((comp: any) => {
+    let expenditure = 0;
+    if (comp.componentNo === 1) comp.annexureI?.forEach((a: any) => (expenditure += Number(a.totalExpenditure) || 0));
+    if (comp.componentNo === 2) comp.annexureII?.forEach((a: any) => (expenditure += Number(a.totalExpenditure) || 0));
+    if (comp.componentNo === 3) comp.annexureIII?.forEach((a: any) => (expenditure += Number(a.totalExpenditure) || 0));
+    if (comp.componentNo === 4) comp.annexureIV?.forEach((a: any) => (expenditure += Number(a.totalExpenditure) || 0));
+    if (comp.componentNo === 5) comp.annexureV?.forEach((a: any) => (expenditure += Number(a.totalExpenditure) || 0));
+    if (comp.componentNo === 6) comp.annexureVI?.forEach((a: any) => (expenditure += Number(a.totalExpenditure) || 0));
+
+    let annexureIVData = comp.annexureIV;
+    if (applyC4Fallback && comp.componentNo === 4 && (!comp.annexureIV || comp.annexureIV.length === 0)) {
+      const c4Fallback = REAL_PM_EVIDYA_BUDGET_COMPONENTS.find((c) => c.componentNo === 4);
+      if (c4Fallback && c4Fallback.annexureIV && c4Fallback.annexureIV.length > 0) {
+        annexureIVData = c4Fallback.annexureIV;
+        expenditure = 0;
+        annexureIVData.forEach((a: any) => (expenditure += Number(a.totalExpenditure) || 0));
+      }
+    }
+
+    const annexureVData = comp.annexureV || [];
+    const unutilized = comp.approvedBudget - expenditure;
+    const utilization = comp.approvedBudget > 0 ? (expenditure / comp.approvedBudget) * 100 : 0;
+
+    return {
+      ...comp,
+      ...(comp.componentNo === 4 ? { annexureIV: annexureIVData } : {}),
+      ...(comp.componentNo === 5 ? { annexureV: annexureVData } : {}),
+      expenditureIncurred: expenditure,
+      unutilizedBalance: unutilized,
+      utilizationPercent: utilization.toFixed(2),
+    };
+  });
+}
+
+const fetchVerifiedLiveBudgetComponentsCached = cachedQuery(
   async (isSummary: boolean) => {
     const components = await prisma.budgetComponent.findMany({
       where: { componentNo: { lte: 6 } }, // Head 7 Studio Upgradation is offline-only
@@ -36,59 +77,16 @@ export const getCachedBudgetComponentsResult = cachedQuery(
       orderBy: { componentNo: 'asc' },
     });
 
-    if (!components || components.length === 0) {
-      return REAL_PM_EVIDYA_BUDGET_COMPONENTS.map((c: any) => {
-        let expenditure = 0;
-        if (c.componentNo === 1) c.annexureI?.forEach((a: any) => (expenditure += Number(a.totalExpenditure) || 0));
-        if (c.componentNo === 2) c.annexureII?.forEach((a: any) => (expenditure += Number(a.totalExpenditure) || 0));
-        if (c.componentNo === 3) c.annexureIII?.forEach((a: any) => (expenditure += Number(a.totalExpenditure) || 0));
-        if (c.componentNo === 4) c.annexureIV?.forEach((a: any) => (expenditure += Number(a.totalExpenditure) || 0));
-        if (c.componentNo === 5) c.annexureV?.forEach((a: any) => (expenditure += Number(a.totalExpenditure) || 0));
-        if (c.componentNo === 6) c.annexureVI?.forEach((a: any) => (expenditure += Number(a.totalExpenditure) || 0));
-
-        const unutilized = c.approvedBudget - expenditure;
-        const utilization = c.approvedBudget > 0 ? (expenditure / c.approvedBudget) * 100 : 0;
-        return {
-          ...c,
-          expenditureIncurred: expenditure,
-          unutilizedBalance: unutilized,
-          utilizationPercent: utilization.toFixed(2),
-        };
-      });
+    const fallbackMeta = getFallbackMetadata(components);
+    if (fallbackMeta?.isFallback) {
+      throw new BudgetFallbackSentinelError(fallbackMeta.reason || 'LIVESTORE_FALLBACK');
     }
 
-    return components.map((comp: any) => {
-      let expenditure = 0;
-      if (comp.componentNo === 1) comp.annexureI?.forEach((a: any) => (expenditure += Number(a.totalExpenditure) || 0));
-      if (comp.componentNo === 2) comp.annexureII?.forEach((a: any) => (expenditure += Number(a.totalExpenditure) || 0));
-      if (comp.componentNo === 3) comp.annexureIII?.forEach((a: any) => (expenditure += Number(a.totalExpenditure) || 0));
-      if (comp.componentNo === 4) comp.annexureIV?.forEach((a: any) => (expenditure += Number(a.totalExpenditure) || 0));
-      if (comp.componentNo === 5) comp.annexureV?.forEach((a: any) => (expenditure += Number(a.totalExpenditure) || 0));
-      if (comp.componentNo === 6) comp.annexureVI?.forEach((a: any) => (expenditure += Number(a.totalExpenditure) || 0));
+    if (!components || components.length === 0) {
+      throw new BudgetFallbackSentinelError('EMPTY_BUDGET_COMPONENTS');
+    }
 
-      let annexureIVData = comp.annexureIV;
-      if (comp.componentNo === 4 && (!comp.annexureIV || comp.annexureIV.length === 0)) {
-        const c4Fallback = REAL_PM_EVIDYA_BUDGET_COMPONENTS.find((c) => c.componentNo === 4);
-        if (c4Fallback && c4Fallback.annexureIV && c4Fallback.annexureIV.length > 0) {
-          annexureIVData = c4Fallback.annexureIV;
-          expenditure = 0;
-          annexureIVData.forEach((a: any) => (expenditure += Number(a.totalExpenditure) || 0));
-        }
-      }
-
-      const annexureVData = comp.annexureV || [];
-      const unutilized = comp.approvedBudget - expenditure;
-      const utilization = comp.approvedBudget > 0 ? (expenditure / comp.approvedBudget) * 100 : 0;
-
-      return {
-        ...comp,
-        ...(comp.componentNo === 4 ? { annexureIV: annexureIVData } : {}),
-        ...(comp.componentNo === 5 ? { annexureV: annexureVData } : {}),
-        expenditureIncurred: expenditure,
-        unutilizedBalance: unutilized,
-        utilizationPercent: utilization.toFixed(2),
-      };
-    });
+    return computeBudgetComponentMetricsList(components, true);
   },
   ['portal-budget-components-result-v1'],
   {
@@ -108,10 +106,35 @@ export const getCachedBudgetComponentsResult = cachedQuery(
 );
 
 /**
- * Shared Cross-Lambda Component Query (Heads 1 to 6).
- * Exported here so both Server Actions and `/api/warmup` share the exact same Next.js Data Cache keys.
+ * Shared Cross-Lambda Budget Components Loader (`summaryOnly` or full annexures).
+ * Reused by Dashboard, Budget Master, Reports, and `/api/warmup`.
+ * Never stores unverified fallback financial figures in Next.js Data Cache (`unstable_cache`).
  */
-export const getCachedComponentByNo = cachedQuery(
+export async function getCachedBudgetComponentsResult(isSummary: boolean) {
+  try {
+    return await fetchVerifiedLiveBudgetComponentsCached(isSummary);
+  } catch (err: any) {
+    const reason =
+      err instanceof BudgetFallbackSentinelError
+        ? err.reason
+        : String(err?.code || err?.message || 'DB_ERROR');
+    const fallbackComputed = computeBudgetComponentMetricsList(REAL_PM_EVIDYA_BUDGET_COMPONENTS, false);
+    return markFallbackResult(fallbackComputed, {
+      isFallback: true,
+      source: 'livestore_fallback',
+      model: 'BudgetComponent',
+      operation: 'findMany',
+      reason,
+      timestamp: new Date().toISOString(),
+    });
+  }
+}
+
+/**
+ * Shared Cross-Lambda Component Query (Heads 1 to 6).
+ * Never caches failed DB reads or LiveStore fallback data in Next.js Data Cache.
+ */
+const fetchVerifiedComponentByNoCached = cachedQuery(
   async (componentNo: number) => {
     const includeMap: Record<number, any> = {
       1: { annexureI: { orderBy: { createdAt: 'asc' } } },
@@ -121,10 +144,18 @@ export const getCachedComponentByNo = cachedQuery(
       5: { annexureV: { orderBy: { createdAt: 'desc' } } },
       6: { annexureVI: { orderBy: { createdAt: 'desc' } } },
     };
-    return await prisma.budgetComponent.findUnique({
+    const comp = await prisma.budgetComponent.findUnique({
       where: { componentNo },
       include: includeMap[componentNo],
-    }).catch(() => null);
+    });
+    const fb = getFallbackMetadata(comp);
+    if (fb?.isFallback) {
+      throw new BudgetFallbackSentinelError(fb.reason || 'LIVESTORE_FALLBACK');
+    }
+    if (!comp) {
+      throw new BudgetFallbackSentinelError(`COMPONENT_${componentNo}_NOT_FOUND`);
+    }
+    return comp;
   },
   ['portal-budget-component-by-no-v1'],
   {
@@ -142,7 +173,28 @@ export const getCachedComponentByNo = cachedQuery(
   }
 );
 
-export const getCachedDocumentsAndSmes = cachedQuery(
+export async function getCachedComponentByNo(componentNo: number) {
+  try {
+    return await fetchVerifiedComponentByNoCached(componentNo);
+  } catch (err: any) {
+    const reason =
+      err instanceof BudgetFallbackSentinelError
+        ? err.reason
+        : String(err?.code || err?.message || 'DB_ERROR');
+    const fallbackComp = REAL_PM_EVIDYA_BUDGET_COMPONENTS.find((c) => c.componentNo === componentNo);
+    if (!fallbackComp) return null;
+    return markFallbackResult(JSON.parse(JSON.stringify(fallbackComp)), {
+      isFallback: true,
+      source: 'livestore_fallback',
+      model: 'BudgetComponent',
+      operation: 'findUnique',
+      reason,
+      timestamp: new Date().toISOString(),
+    });
+  }
+}
+
+const fetchVerifiedDocumentsAndSmesCached = cachedQuery(
   async () => {
     const [documents, smes] = await Promise.all([
       prisma.document.findMany({
@@ -166,15 +218,42 @@ export const getCachedDocumentsAndSmes = cachedQuery(
         orderBy: { createdAt: 'desc' },
       }),
     ]);
+    const docFb = getFallbackMetadata(documents);
+    const smeFb = getFallbackMetadata(smes);
+    if (docFb?.isFallback || smeFb?.isFallback) {
+      throw new BudgetFallbackSentinelError(docFb?.reason || smeFb?.reason || 'LIVESTORE_FALLBACK');
+    }
     return { documents, smes };
   },
   ['portal-documents-and-smes-v1'],
   { revalidate: 300, tags: [CACHE_TAGS.DOCUMENTS, CACHE_TAGS.SMES] }
 );
 
-export const getCachedAccountsWorkEntries = cachedQuery(
+export async function getCachedDocumentsAndSmes() {
+  try {
+    return await fetchVerifiedDocumentsAndSmesCached();
+  } catch (err: any) {
+    const reason =
+      err instanceof BudgetFallbackSentinelError
+        ? err.reason
+        : String(err?.code || err?.message || 'DB_ERROR');
+    return markFallbackResult(
+      { documents: [], smes: [] },
+      {
+        isFallback: true,
+        source: 'livestore_fallback',
+        model: 'Document',
+        operation: 'findMany',
+        reason,
+        timestamp: new Date().toISOString(),
+      }
+    );
+  }
+}
+
+const fetchVerifiedAccountsWorkEntriesCached = cachedQuery(
   async () => {
-    return await prisma.sMEWorkEntry.findMany({
+    const entries = await prisma.sMEWorkEntry.findMany({
       include: {
         sme: true,
         payments: true,
@@ -184,85 +263,128 @@ export const getCachedAccountsWorkEntries = cachedQuery(
       },
       orderBy: { createdAt: 'desc' },
     });
+    const fb = getFallbackMetadata(entries);
+    if (fb?.isFallback) {
+      throw new BudgetFallbackSentinelError(fb.reason || 'LIVESTORE_FALLBACK');
+    }
+    return entries;
   },
   ['portal-accounts-work-entries-v1'],
   { revalidate: 300, tags: [CACHE_TAGS.SMES, CACHE_TAGS.DOCUMENTS] }
 );
 
-export const getCachedSmeWorkEntriesList = cachedQuery(
+export async function getCachedAccountsWorkEntries() {
+  try {
+    return await fetchVerifiedAccountsWorkEntriesCached();
+  } catch (err: any) {
+    const reason =
+      err instanceof BudgetFallbackSentinelError
+        ? err.reason
+        : String(err?.code || err?.message || 'DB_ERROR');
+    const { REAL_PM_EVIDYA_SME_WORK_ENTRIES } = await import('./fallbackData');
+    return markFallbackResult(JSON.parse(JSON.stringify(REAL_PM_EVIDYA_SME_WORK_ENTRIES)), {
+      isFallback: true,
+      source: 'livestore_fallback',
+      model: 'SMEWorkEntry',
+      operation: 'findMany',
+      reason,
+      timestamp: new Date().toISOString(),
+    });
+  }
+}
+
+function enrichSmeWorkEntryContacts(workEntries: any[]) {
+  for (const entry of workEntries) {
+    if (entry.sme) {
+      const contact = findSmeContact(entry.sme.name, entry.epicSequence);
+      if (contact) {
+        if ((entry.sme.contactNumber === null || entry.sme.contactNumber === undefined || entry.sme.contactNumber === '') && contact.phone) {
+          entry.sme.contactNumber = contact.phone;
+        }
+        if ((entry.sme.email === null || entry.sme.email === undefined || entry.sme.email === '') && contact.email) {
+          entry.sme.email = contact.email;
+        }
+      }
+    }
+  }
+  workEntries.sort((a, b) => (b.epicSequence || 0) - (a.epicSequence || 0));
+  return workEntries;
+}
+
+const fetchVerifiedSmeWorkEntriesListCached = cachedQuery(
   async (): Promise<any[]> => {
-    let workEntries: any[] = [];
-    try {
-      workEntries = await prisma.sMEWorkEntry.findMany({
-        include: {
-          sme: true,
-          payments: true,
-          documents: {
-            orderBy: { updatedAt: 'desc' },
-          },
+    const workEntries = await prisma.sMEWorkEntry.findMany({
+      include: {
+        sme: true,
+        payments: true,
+        documents: {
+          orderBy: { updatedAt: 'desc' },
         },
-        orderBy: { epicSequence: 'desc' },
-      });
-    } catch (e) {
-      console.warn('Failed to load SMEWorkEntries from DB:', e);
+      },
+      orderBy: { epicSequence: 'desc' },
+    });
+    const fb = getFallbackMetadata(workEntries);
+    if (fb?.isFallback) {
+      throw new BudgetFallbackSentinelError(fb.reason || 'LIVESTORE_FALLBACK');
+    }
+    if (!workEntries || workEntries.length === 0) {
+      throw new BudgetFallbackSentinelError('EMPTY_SME_WORK_ENTRIES');
     }
 
     const { REAL_PM_EVIDYA_SME_WORK_ENTRIES } = await import('./fallbackData');
+    const existingIds = new Set(workEntries.map((e: any) => e.id));
+    const existingSeqs = new Set(workEntries.map((e: any) => e.epicSequence));
+    const existingNames = new Set(workEntries.map((e: any) => e.sme?.name?.trim().toLowerCase()).filter(Boolean));
 
-    if (!workEntries || workEntries.length === 0) {
-      workEntries = [...REAL_PM_EVIDYA_SME_WORK_ENTRIES];
-    } else {
-      const existingIds = new Set(workEntries.map((e) => e.id));
-      const existingSeqs = new Set(workEntries.map((e) => e.epicSequence));
-      const existingNames = new Set(workEntries.map((e) => e.sme?.name?.trim().toLowerCase()).filter(Boolean));
-
-      for (const fb of REAL_PM_EVIDYA_SME_WORK_ENTRIES as any[]) {
-        const fbName = fb.sme?.name?.trim().toLowerCase();
-        if (!existingIds.has(fb.id) && !existingSeqs.has(fb.epicSequence) && (!fbName || !existingNames.has(fbName))) {
-          workEntries.push(fb);
-        }
+    for (const item of REAL_PM_EVIDYA_SME_WORK_ENTRIES as any[]) {
+      const fbName = item.sme?.name?.trim().toLowerCase();
+      if (!existingIds.has(item.id) && !existingSeqs.has(item.epicSequence) && (!fbName || !existingNames.has(fbName))) {
+        workEntries.push(item);
       }
-
-      try {
-        const dbSmes = await prisma.sME.findMany();
-        const linkedSmeIds = new Set(workEntries.map((e) => e.smeId).filter(Boolean));
-        for (const s of dbSmes) {
-          if (!linkedSmeIds.has(s.id)) {
-            const matchedFb = (REAL_PM_EVIDYA_SME_WORK_ENTRIES as any[]).find(
-              (fb) => fb.smeId === s.id || fb.sme?.name?.trim().toLowerCase() === s.name.trim().toLowerCase()
-            );
-            if (matchedFb && !workEntries.some((e) => e.id === matchedFb.id)) {
-              workEntries.push({ ...matchedFb, sme: s, smeId: s.id });
-              linkedSmeIds.add(s.id);
-            }
-          }
-        }
-
-        // All 17 authentic SMEs and linked work entries preserved strictly
-      } catch (_) {}
-
-      for (const entry of workEntries) {
-        if (entry.sme) {
-          const contact = findSmeContact(entry.sme.name, entry.epicSequence);
-          if (contact) {
-            if ((entry.sme.contactNumber === null || entry.sme.contactNumber === undefined || entry.sme.contactNumber === '') && contact.phone) {
-              entry.sme.contactNumber = contact.phone;
-            }
-            if ((entry.sme.email === null || entry.sme.email === undefined || entry.sme.email === '') && contact.email) {
-              entry.sme.email = contact.email;
-            }
-          }
-        }
-      }
-
-      workEntries.sort((a, b) => (b.epicSequence || 0) - (a.epicSequence || 0));
     }
 
-    return workEntries;
+    try {
+      const dbSmes = await prisma.sME.findMany();
+      const linkedSmeIds = new Set(workEntries.map((e: any) => e.smeId).filter(Boolean));
+      for (const s of dbSmes) {
+        if (!linkedSmeIds.has(s.id)) {
+          const matchedFb = (REAL_PM_EVIDYA_SME_WORK_ENTRIES as any[]).find(
+            (item) => item.smeId === s.id || item.sme?.name?.trim().toLowerCase() === s.name.trim().toLowerCase()
+          );
+          if (matchedFb && !workEntries.some((e: any) => e.id === matchedFb.id)) {
+            workEntries.push({ ...matchedFb, sme: s, smeId: s.id });
+            linkedSmeIds.add(s.id);
+          }
+        }
+      }
+    } catch (_) {}
+
+    return enrichSmeWorkEntryContacts(workEntries);
   },
   ['portal-sme-list-entries-v1'],
   { revalidate: 300, tags: [CACHE_TAGS.SMES, CACHE_TAGS.DOCUMENTS] }
 );
+
+export async function getCachedSmeWorkEntriesList(): Promise<any[]> {
+  try {
+    return await fetchVerifiedSmeWorkEntriesListCached();
+  } catch (err: any) {
+    const reason =
+      err instanceof BudgetFallbackSentinelError
+        ? err.reason
+        : String(err?.code || err?.message || 'DB_ERROR');
+    const { REAL_PM_EVIDYA_SME_WORK_ENTRIES } = await import('./fallbackData');
+    const fallbackEntries = enrichSmeWorkEntryContacts(JSON.parse(JSON.stringify(REAL_PM_EVIDYA_SME_WORK_ENTRIES)));
+    return markFallbackResult(fallbackEntries, {
+      isFallback: true,
+      source: 'livestore_fallback',
+      model: 'SMEWorkEntry',
+      operation: 'findMany',
+      reason,
+      timestamp: new Date().toISOString(),
+    });
+  }
+}
 
 /**
  * Lightweight Neon compute wake-up + core financial/dashboard Data Cache prime.

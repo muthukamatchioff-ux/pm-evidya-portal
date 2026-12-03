@@ -17,7 +17,31 @@ export default function ReportsClient({
   role?: string 
 }) {
   const [selectedComponents, setSelectedComponents] = useState<string[]>([]);
-  const { smes = [], production = [], auditLogs = [], epicWorkEntries = [], topicProductionRecords = [] } = comprehensiveData || {};
+  const {
+    smes = [],
+    production = [],
+    productionSource,
+    auditLogs = [],
+    epicWorkEntries = [],
+    topicProductionRecords = [],
+    dataStatus,
+    partialErrors = [],
+    fallbackSections = [],
+    sectionSources,
+    error: comprehensiveError,
+  } = comprehensiveData || {};
+
+  const failedSectionSet = React.useMemo(
+    () => new Set((Array.isArray(partialErrors) ? partialErrors : []).map((err: any) => err?.section)),
+    [partialErrors]
+  );
+  const fallbackSectionList = Array.isArray(fallbackSections) ? fallbackSections : [];
+  const hasAnyFallbackSection = fallbackSectionList.length > 0 || Boolean(productionSource?.isFallback);
+  const isCompleteFailure =
+    dataStatus === 'FAILED' || (comprehensiveData?.success === false && !dataStatus);
+  const isPartialFailure =
+    !isCompleteFailure &&
+    (dataStatus === 'PARTIAL' || (Array.isArray(partialErrors) && partialErrors.length > 0));
 
   const canViewFinancials = role === 'ADMIN' || role === 'TEAM_MEMBER';
   const canViewAuditLogs = role === 'ADMIN' || role === 'TEAM_MEMBER';
@@ -41,7 +65,13 @@ export default function ReportsClient({
 
   // SME Epic Workflow Report States
   const [selectedEpicId, setSelectedEpicId] = useState<string>('');
-  const [epicHistoryData, setEpicHistoryData] = useState<{ workEntry: any, auditLogs: any[] } | null>(null);
+  const [epicHistoryData, setEpicHistoryData] = useState<{
+    workEntry: any;
+    auditLogs: any[];
+    isFallback?: boolean;
+    dataSource?: string;
+    notice?: string;
+  } | null>(null);
   const [isEpicModalOpen, setIsEpicModalOpen] = useState(false);
   const [isPrintingEpic, setIsPrintingEpic] = useState(false);
   const [isLoadingEpic, setIsLoadingEpic] = useState(false);
@@ -63,7 +93,13 @@ export default function ReportsClient({
       if (res && res.success && res.data) {
         setEpicHistoryData(res.data);
       } else if (cached) {
-        setEpicHistoryData({ workEntry: cached, auditLogs: [] });
+        setEpicHistoryData({
+          workEntry: cached,
+          auditLogs: [],
+          isFallback: true,
+          dataSource: 'livestore_fallback',
+          notice: res?.error || 'Live EPIC history lookup failed; displaying previously loaded summary without live audit logs.',
+        });
       } else {
         alert(res?.error || 'Could not load Epic record.');
         return;
@@ -85,7 +121,13 @@ export default function ReportsClient({
       if (res && res.success && res.data) {
         setEpicHistoryData(res.data);
       } else if (cached) {
-        setEpicHistoryData({ workEntry: cached, auditLogs: [] });
+        setEpicHistoryData({
+          workEntry: cached,
+          auditLogs: [],
+          isFallback: true,
+          dataSource: 'livestore_fallback',
+          notice: res?.error || 'Live EPIC history lookup failed; displaying previously loaded summary without live audit logs.',
+        });
       }
       setIsPrintingEpic(true);
       setTimeout(() => {
@@ -333,7 +375,15 @@ export default function ReportsClient({
       "Last Updated": new Date(prod.updatedAt).toLocaleDateString('en-IN')
     }));
 
-    if (data.length === 0) return alert("No Production records found");
+    if (data.length === 0) {
+      if (failedSectionSet.has('production') || failedSectionSet.has('epicWorkEntries')) {
+        return alert("Production records are currently unavailable due to a database query failure (not genuine zero records).");
+      }
+      if (productionSource?.isFallback || sectionSources?.epicWorkEntries?.isFallback) {
+        return alert("No Production records available (ProductionRecord table missing or fallback active; no records fabricated).");
+      }
+      return alert("No Production records found");
+    }
     const XLSX = await import('xlsx');
     const ws = XLSX.utils.json_to_sheet(data);
     const wb = XLSX.utils.book_new();
@@ -348,7 +398,12 @@ export default function ReportsClient({
       "Module": log.entity,
       "Record ID": log.entityId
     }));
-    if (data.length === 0) return alert("No Audit Logs found");
+    if (data.length === 0) {
+      if (failedSectionSet.has('auditLogs') || sectionSources?.auditLogs?.isFallback) {
+        return alert("Audit logs are currently unavailable or in fallback mode (not verified zero database records).");
+      }
+      return alert("No Audit Logs found");
+    }
     const XLSX = await import('xlsx');
     const ws = XLSX.utils.json_to_sheet(data);
     const wb = XLSX.utils.book_new();
@@ -358,6 +413,38 @@ export default function ReportsClient({
 
   return (
     <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '24px' }}>
+      {(isCompleteFailure || isPartialFailure || hasAnyFallbackSection) && (
+        <div
+          role={isCompleteFailure ? 'alert' : 'status'}
+          style={{
+            gridColumn: '1 / -1',
+            padding: '12px 16px',
+            borderRadius: '8px',
+            backgroundColor: isCompleteFailure ? '#fef2f2' : '#fffbeb',
+            border: `1px solid ${isCompleteFailure ? '#fca5a5' : '#fcd34d'}`,
+            color: isCompleteFailure ? '#991b1b' : '#92400e',
+            fontSize: '13px',
+            lineHeight: 1.5
+          }}
+        >
+          <strong>
+            {isCompleteFailure
+              ? 'Report Data Unavailable (Complete Failure):'
+              : isPartialFailure
+              ? 'Partial Report Data Loaded:'
+              : fallbackSectionList.some((f: any) => f.section !== 'production')
+              ? 'LiveStore Fallback Active for Report Sections:'
+              : 'LiveStore Fallback Active for Legacy Production Records:'}
+          </strong>{' '}
+          {isCompleteFailure
+            ? `Report queries failed across all sections (${comprehensiveError || 'database error'}). Empty sections reflect unavailable data, not zero records.`
+            : isPartialFailure
+            ? `One or more report sections could not be loaded (${(partialErrors || []).map((e: any) => e.label).join(', ')}). All other loaded financial, SME, and EPIC sections remain intact; failed sections are unavailable rather than empty.`
+            : fallbackSectionList.length > 0
+            ? `LiveStore fallback data is active for: ${fallbackSectionList.map((f: any) => `${f.label} (${f.reason})`).join(', ')}. Results are not verified live PostgreSQL records.`
+            : productionSource?.notice || 'Legacy ProductionRecord entries are using fallback mode; Budget and EPIC workflow data remain unaffected.'}
+        </div>
+      )}
       
       {/* SECTION 0A: NCERT Report Banner (100% Template-Based Automated MIS Tracker) */}
       <div className={styles.sectionCard} style={{ gridColumn: '1 / -1', border: '2px solid #059669', background: 'linear-gradient(135deg, #ffffff 0%, #ecfdf5 100%)', boxShadow: '0 4px 12px rgba(5, 150, 105, 0.08)' }}>
@@ -1686,6 +1773,24 @@ export default function ReportsClient({
             </div>
             
             <div style={{ padding: '16px' }}>
+              {epicHistoryData.isFallback && (
+                <div
+                  role="status"
+                  style={{
+                    marginBottom: '12px',
+                    padding: '10px 14px',
+                    borderRadius: '8px',
+                    backgroundColor: '#fffbeb',
+                    border: '1px solid #fcd34d',
+                    color: '#92400e',
+                    fontSize: '12.5px',
+                    fontWeight: 500
+                  }}
+                >
+                  <strong>Fallback / Partial EPIC History:</strong>{' '}
+                  {epicHistoryData.notice || 'Some EPIC history sections used fallback data or were unavailable from the database.'}
+                </div>
+              )}
               <EpicWorkflowReport 
                 entry={epicHistoryData.workEntry} 
                 auditLogs={epicHistoryData.auditLogs} 

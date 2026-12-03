@@ -1,6 +1,7 @@
 'use server';
 
 import { prisma } from '@/lib/prisma';
+import { getFallbackMetadata } from '@/lib/dbResilience';
 import { checkAuth, getRole, getEmail } from '@/lib/auth';
 import { parseAssignedEpics, matchesCameramanName, matchesEditorName } from '@/lib/epicHelpers';
 import { syncTrackerIfNeeded } from '@/lib/syncTracker';
@@ -245,10 +246,14 @@ export async function getTopicProductionRecords() {
     }
 
     // Query deleted records from AuditLog to ensure permanently deleted entries NEVER reappear
+    let auditLogsUnavailable = false;
     const deletedLogs = await prisma.auditLog.findMany({
       where: { action: 'DELETE_PRODUCTION_ENTRY' },
       select: { entityId: true, newData: true }
-    }).catch(() => []);
+    }).catch(() => {
+      auditLogsUnavailable = true;
+      return [];
+    });
 
     const deletedIds = new Set<string>();
     const deletedTitles = new Set<string>();
@@ -447,8 +452,33 @@ export async function getTopicProductionRecords() {
       };
     });
 
+    const entriesFallbackMeta = getFallbackMetadata(allEntries);
+    const videosFallbackMeta = getFallbackMetadata(allVideos);
+    const isFallback = Boolean(entriesFallbackMeta?.isFallback || videosFallbackMeta?.isFallback);
+    const fallbackReason = entriesFallbackMeta?.reason || videosFallbackMeta?.reason;
+    const provenanceFields: {
+      dataSource: 'database' | 'livestore_fallback';
+      isFallback: boolean;
+      reason?: string;
+      notice?: string;
+    } = {
+      dataSource: isFallback ? 'livestore_fallback' : 'database',
+      isFallback,
+      ...(fallbackReason ? { reason: fallbackReason } : {}),
+      ...(isFallback
+        ? {
+            notice:
+              'Video Production Tracker is showing LiveStore fallback records rather than live PostgreSQL data.',
+          }
+        : {}),
+    };
+
     if (role === 'ADMIN' || role === 'TEAM_MEMBER' || role === 'VIEWER' || role === 'HIGHER_OFFICIAL_VIEWER') {
-      return { success: true, data: allRecords };
+      const adminResponse = { success: true, data: allRecords, ...provenanceFields };
+      if (!isFallback && !auditLogsUnavailable) {
+        cachedTopicProductionRecords.set(cacheKey, { data: adminResponse, timestamp: Date.now() });
+      }
+      return adminResponse;
     }
 
     if (!email) {
@@ -467,7 +497,15 @@ export async function getTopicProductionRecords() {
     const userNameLower = (user.name || '').toLowerCase().trim();
     const userEmailLower = user.email.toLowerCase().trim();
 
-    let response: { success: boolean; data?: any[]; error?: string } = { success: true, data: allRecords };
+    let response: {
+      success: boolean;
+      data?: any[];
+      error?: string;
+      dataSource?: 'database' | 'livestore_fallback';
+      isFallback?: boolean;
+      reason?: string;
+      notice?: string;
+    } = { success: true, data: allRecords, ...provenanceFields };
 
     if (role === 'CAMERAMAN') {
       const filtered = allRecords.filter((entry: any) => {
@@ -479,7 +517,7 @@ export async function getTopicProductionRecords() {
         });
         return matchesCanonical || matchesSequence || matchesCameraman;
       });
-      response = { success: true, data: filtered };
+      response = { success: true, data: filtered, ...provenanceFields };
     } else if (role === 'EDITOR') {
       const filtered = allRecords.filter((entry: any) => {
         const matchesCanonical = (entry.editorId && entry.editorId === user.id) ||
@@ -490,10 +528,12 @@ export async function getTopicProductionRecords() {
         });
         return matchesCanonical || matchesSequence || matchesEditor;
       });
-      response = { success: true, data: filtered };
+      response = { success: true, data: filtered, ...provenanceFields };
     }
 
-    cachedTopicProductionRecords.set(cacheKey, { data: response, timestamp: Date.now() });
+    if (!isFallback && !auditLogsUnavailable) {
+      cachedTopicProductionRecords.set(cacheKey, { data: response, timestamp: Date.now() });
+    }
     return response;
   } catch (error: any) {
     return { success: false, error: error.message };

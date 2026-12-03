@@ -1,4 +1,5 @@
 import { prisma } from './prisma';
+import { getFallbackMetadata, markFallbackResult } from './dbResilience';
 import { cachedQuery, CACHE_TAGS, expireTags } from './dataCache';
 import { BUNDLED_VIDEO_CATALOG, BundledVideoItem } from './bundledVideoData';
 import {
@@ -24,6 +25,21 @@ const CACHE_TTL_MS = 60000; // 60 seconds
 export function invalidateVideoCatalogCache(): void {
   inMemoryVideoCache = null;
   expireTags([CACHE_TAGS.VIDEOS, CACHE_TAGS.PRODUCTION, CACHE_TAGS.REPORTS]);
+}
+
+class VideoCatalogFallbackSentinel extends Error {
+  reason: string;
+  constructor(reason: string) {
+    super(`VIDEO_CATALOG_FALLBACK:${reason}`);
+    this.name = 'VideoCatalogFallbackSentinel';
+    this.reason = reason;
+  }
+}
+
+function getBundledFallbackVideoLibrary(): BundledVideoItem[] {
+  const list = BUNDLED_VIDEO_CATALOG.map((v) => ({ ...v }));
+  list.sort((a, b) => a.id.localeCompare(b.id, undefined, { numeric: true }));
+  return list;
 }
 
 const buildAuthoritativeVideoLibraryCached = cachedQuery(
@@ -52,6 +68,14 @@ const buildAuthoritativeVideoLibraryCached = cachedQuery(
         prisma.videoEditorRecord.findMany(),
         prisma.shootingSchedule.findMany(),
       ]);
+
+      const videosFb = getFallbackMetadata(dbVideos);
+      const editorsFb = getFallbackMetadata(dbEditors);
+      const schedulesFb = getFallbackMetadata(dbSchedules);
+      if (videosFb?.isFallback || editorsFb?.isFallback || schedulesFb?.isFallback) {
+        const reason = videosFb?.reason || editorsFb?.reason || schedulesFb?.reason || 'LIVESTORE_FALLBACK';
+        throw new VideoCatalogFallbackSentinel(reason);
+      }
 
       if (dbVideos && dbVideos.length > 0) {
         const edByTitle = new Map<string, any>();
@@ -164,8 +188,12 @@ const buildAuthoritativeVideoLibraryCached = cachedQuery(
           catalogMap.set(v.id, item);
         });
       }
-    } catch (err) {
-      console.warn('Prisma video library query failed, utilizing bundled video catalog:', err);
+    } catch (err: any) {
+      if (err instanceof VideoCatalogFallbackSentinel) {
+        throw err;
+      }
+      console.warn('Prisma video library query failed, skipping cache and utilizing fallback video catalog:', err);
+      throw new VideoCatalogFallbackSentinel(String(err?.code || err?.message || 'DB_ERROR'));
     }
 
     const distinctVideos = Array.from(catalogMap.values());
@@ -182,14 +210,27 @@ export async function getAuthoritativeVideoLibrary(): Promise<BundledVideoItem[]
     return inMemoryVideoCache.data;
   }
 
-  const distinctVideos = await buildAuthoritativeVideoLibraryCached();
-
-  inMemoryVideoCache = {
-    timestamp: now,
-    data: distinctVideos,
-  };
-
-  return distinctVideos;
+  try {
+    const distinctVideos = await buildAuthoritativeVideoLibraryCached();
+    inMemoryVideoCache = {
+      timestamp: now,
+      data: distinctVideos,
+    };
+    return distinctVideos;
+  } catch (err: any) {
+    const reason =
+      err instanceof VideoCatalogFallbackSentinel
+        ? err.reason
+        : String(err?.code || err?.message || 'DB_ERROR');
+    return markFallbackResult(getBundledFallbackVideoLibrary(), {
+      isFallback: true,
+      source: 'livestore_fallback',
+      model: 'VideoLibrary',
+      operation: 'findMany',
+      reason,
+      timestamp: new Date().toISOString(),
+    });
+  }
 }
 
 export async function getVideosForMonth(monthKey: string): Promise<BundledVideoItem[]> {

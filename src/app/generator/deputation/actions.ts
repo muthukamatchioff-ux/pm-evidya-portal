@@ -1,6 +1,6 @@
 'use server';
 
-import { prisma } from '@/lib/prisma';
+import { prisma, getFallbackMetadata } from '@/lib/prisma';
 import { checkAuth, getEmail } from '@/lib/auth';
 import { logAudit } from '@/lib/audit';
 import { revalidatePath } from 'next/cache';
@@ -86,6 +86,9 @@ export async function getCommunicationsWorkEntries() {
   try {
     const { REAL_PM_EVIDYA_SME_WORK_ENTRIES } = await import('@/lib/fallbackData');
     let entries: any[] = [];
+    let isFallback = false;
+    let fallbackReason: string | undefined;
+
     try {
       entries = await prisma.sMEWorkEntry.findMany({
         include: {
@@ -97,10 +100,25 @@ export async function getCommunicationsWorkEntries() {
         },
         orderBy: { epicSequence: 'asc' }
       });
-    } catch {}
+      const fbMeta = getFallbackMetadata(entries);
+      if (fbMeta?.isFallback) {
+        isFallback = true;
+        fallbackReason = fbMeta.reason;
+      }
+    } catch (dbErr: any) {
+      isFallback = true;
+      fallbackReason = String(dbErr?.code || dbErr?.message || 'DB_ERROR');
+    }
 
     if (!entries || entries.length === 0) {
-      return { success: true, entries: REAL_PM_EVIDYA_SME_WORK_ENTRIES };
+      return {
+        success: true,
+        entries: REAL_PM_EVIDYA_SME_WORK_ENTRIES,
+        dataSource: 'livestore_fallback' as const,
+        isFallback: true,
+        reason: fallbackReason || 'EMPTY_DB_FALLBACK',
+        notice: 'Communications work entries are currently loaded from the fallback store rather than live PostgreSQL.',
+      };
     }
 
     if (entries.length < REAL_PM_EVIDYA_SME_WORK_ENTRIES.length) {
@@ -109,19 +127,46 @@ export async function getCommunicationsWorkEntries() {
       for (const fb of (REAL_PM_EVIDYA_SME_WORK_ENTRIES as any[])) {
         if (!existingIds.has(fb.id) && !existingSeqs.has(fb.epicSequence)) {
           entries.push(fb);
+          isFallback = true;
+          fallbackReason = fallbackReason || 'PARTIAL_FALLBACK_MERGE';
         }
       }
       entries.sort((a, b) => (a.epicSequence || 0) - (b.epicSequence || 0));
     }
 
-    return { success: true, entries };
+    return {
+      success: true,
+      entries,
+      dataSource: isFallback ? ('livestore_fallback' as const) : ('database' as const),
+      isFallback,
+      ...(fallbackReason ? { reason: fallbackReason } : {}),
+      ...(isFallback
+        ? {
+            notice:
+              'Communications work entries include fallback records because live PostgreSQL rows were unavailable or incomplete.',
+          }
+        : {}),
+    };
   } catch (error: any) {
     console.error('Failed to get Communications work entries:', error);
     try {
       const { REAL_PM_EVIDYA_SME_WORK_ENTRIES } = await import('@/lib/fallbackData');
-      return { success: true, entries: REAL_PM_EVIDYA_SME_WORK_ENTRIES };
+      return {
+        success: true,
+        entries: REAL_PM_EVIDYA_SME_WORK_ENTRIES,
+        dataSource: 'livestore_fallback' as const,
+        isFallback: true,
+        reason: String(error?.code || error?.message || 'DB_ERROR'),
+        notice: 'Communications work entries are currently loaded from the fallback store due to a database error.',
+      };
     } catch {
-      return { success: false, error: error?.message || 'Failed to load entries', entries: [] };
+      return {
+        success: false,
+        error: error?.message || 'Failed to load entries',
+        entries: [],
+        dataSource: 'unavailable' as const,
+        isFallback: true,
+      };
     }
   }
 }
@@ -286,10 +331,10 @@ export async function saveCommunicationsStage(
         console.error('Prisma document save failed for Stage A:', docDbErr);
       }
 
-      if (!savedDocument) {
+      if (!savedDocument || getFallbackMetadata(savedDocument)?.isFallback) {
         return {
           success: false,
-          error: 'Failed to save Approval Letter parameters to the database.'
+          error: 'Failed to save Approval Letter parameters to the PostgreSQL database.'
         };
       }
 
@@ -361,10 +406,10 @@ export async function saveCommunicationsStage(
         console.error('Prisma document save failed for Stage B:', docDbErr);
       }
 
-      if (!savedDocument) {
+      if (!savedDocument || getFallbackMetadata(savedDocument)?.isFallback) {
         return {
           success: false,
-          error: 'Failed to save Work Completion parameters to the database.'
+          error: 'Failed to save Work Completion parameters to the PostgreSQL database.'
         };
       }
 
@@ -452,10 +497,10 @@ export async function saveCommunicationsStage(
         console.error('Prisma document save failed for Stage C:', docDbErr);
       }
 
-      if (!savedDocument) {
+      if (!savedDocument || getFallbackMetadata(savedDocument)?.isFallback) {
         return {
           success: false,
-          error: 'Failed to save Remuneration parameters to the database.'
+          error: 'Failed to save Remuneration parameters to the PostgreSQL database.'
         };
       }
 

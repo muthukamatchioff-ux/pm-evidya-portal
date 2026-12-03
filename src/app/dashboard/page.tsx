@@ -1,7 +1,7 @@
 import React from 'react';
 import Link from 'next/link';
 import { redirect } from 'next/navigation';
-import { getDashboardKPIs, getBudgetComponents } from '@/app/budget/actions';
+import { getDashboardKPIs, getBudgetComponentsWithProvenance } from '@/app/budget/actions';
 import { getRole, requireAuth } from '@/lib/auth';
 import styles from './dashboard.module.css';
 
@@ -16,11 +16,30 @@ export default async function Dashboard() {
     redirect('/video-production');
   }
 
-  const components = await getBudgetComponents({ summaryOnly: true });
+  const budgetResult = await getBudgetComponentsWithProvenance({ summaryOnly: true });
+  const components = budgetResult.components;
   const kpis = await getDashboardKPIs(components);
 
   return (
     <div className={styles.container}>
+      {budgetResult.isFallback && (
+        <div
+          role="status"
+          style={{
+            marginBottom: '16px',
+            padding: '10px 14px',
+            borderRadius: '8px',
+            backgroundColor: '#fffbeb',
+            border: '1px solid #fcd34d',
+            color: '#92400e',
+            fontSize: '13px',
+            fontWeight: 500
+          }}
+        >
+          <strong>Fallback Financial Store Active:</strong>{' '}
+          {budgetResult.notice || 'Live PostgreSQL budget verification was unavailable; displaying fallback figures rather than verified live records.'}
+        </div>
+      )}
       <div className={styles.pageHeader}>
         <div>
           <h1 className={styles.pageTitle}>PM e-Vidya</h1>

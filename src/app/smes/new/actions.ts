@@ -5,6 +5,7 @@ import { redirect } from 'next/navigation';
 import { revalidatePath } from 'next/cache';
 import { checkAuth, getEmail } from '@/lib/auth';
 import { logAudit } from '@/lib/audit';
+import { retryTransientDbOperation, isConnectionDrop } from '@/lib/dbResilience';
 
 export async function createSMEWithEntry(formData: FormData) {
   const authCheck = await checkAuth(['ADMIN']);
@@ -46,7 +47,10 @@ export async function createSMEWithEntry(formData: FormData) {
     // 1. Get next epicSequence safely
     let nextSeq = 21;
     try {
-      const maxRes: any = await prisma.$queryRawUnsafe('SELECT COALESCE(MAX("epicSequence"), 0) as max FROM "SMEWorkEntry";');
+      const maxRes: any = await retryTransientDbOperation(
+        () => prisma.$queryRawUnsafe('SELECT COALESCE(MAX("epicSequence"), 0) as max FROM "SMEWorkEntry";'),
+        { isRetryable: isConnectionDrop }
+      );
       if (maxRes && maxRes[0] && maxRes[0].max !== undefined && maxRes[0].max !== null) {
         nextSeq = Math.max(Number(maxRes[0].max) + 1, 21);
       }

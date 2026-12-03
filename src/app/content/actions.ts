@@ -1,6 +1,7 @@
 'use server';
 
 import { prisma } from '@/lib/prisma';
+import { getFallbackMetadata } from '@/lib/dbResilience';
 import { revalidatePath } from 'next/cache';
 import { checkAuth } from '@/lib/auth';
 import { getAuthoritativeVideoLibrary, invalidateVideoCatalogCache } from '@/lib/videoCatalogService';
@@ -51,20 +52,27 @@ export async function addVideo(data: { smeName: string; trade: string; title: st
     }
   }
   
-  await prisma.videoLibrary.create({
-    data: {
-      smeName: data.smeName,
-      trade: data.trade,
-      title: data.title,
-      videoLink: data.videoLink,
-      epicId: data.epicId || null,
-      duration: realDuration || '0:00:00'
+  try {
+    const created = await prisma.videoLibrary.create({
+      data: {
+        smeName: data.smeName,
+        trade: data.trade,
+        title: data.title,
+        videoLink: data.videoLink,
+        epicId: data.epicId || null,
+        duration: realDuration || '0:00:00'
+      }
+    });
+    if (!created || getFallbackMetadata(created)?.isFallback) {
+      return { success: false, error: 'Database unavailable: video was not persisted to PostgreSQL.' };
     }
-  });
-  
-  revalidateVideoReports();
-  if (warning) return { success: true, warning, duration: realDuration };
-  return { success: true, duration: realDuration };
+
+    revalidateVideoReports();
+    if (warning) return { success: true, warning, duration: realDuration };
+    return { success: true, duration: realDuration };
+  } catch (err: any) {
+    return { success: false, error: err?.message || 'Failed to add video' };
+  }
 }
 
 export async function updateVideo(id: string, data: { smeName: string; trade: string; title: string; videoLink: string; duration?: string; epicId?: string }) {
@@ -84,18 +92,25 @@ export async function updateVideo(id: string, data: { smeName: string; trade: st
     }
   }
 
-  await prisma.videoLibrary.update({
-    where: { id },
-    data: {
-      ...data,
-      duration: newDuration || '0:00:00',
-      epicId: data.epicId || null
+  try {
+    const updated = await prisma.videoLibrary.update({
+      where: { id },
+      data: {
+        ...data,
+        duration: newDuration || '0:00:00',
+        epicId: data.epicId || null
+      }
+    });
+    if (!updated || getFallbackMetadata(updated)?.isFallback) {
+      return { success: false, error: 'Database unavailable: video update was not persisted to PostgreSQL.' };
     }
-  });
-  
-  revalidateVideoReports();
-  if (warning) return { success: true, warning, duration: newDuration };
-  return { success: true, duration: newDuration };
+
+    revalidateVideoReports();
+    if (warning) return { success: true, warning, duration: newDuration };
+    return { success: true, duration: newDuration };
+  } catch (err: any) {
+    return { success: false, error: err?.message || 'Failed to update video' };
+  }
 }
 
 export async function autoAnalyzeSingleVideo(id: string, manualDuration?: string) {
@@ -103,7 +118,9 @@ export async function autoAnalyzeSingleVideo(id: string, manualDuration?: string
   if (!authCheck.success) return authCheck;
 
   const video = await prisma.videoLibrary.findUnique({ where: { id } });
-  if (!video) return { success: false, error: 'Video not found' };
+  if (!video || getFallbackMetadata(video)?.isFallback) {
+    return { success: false, error: 'Video not found in live database' };
+  }
 
   let finalDuration = manualDuration && manualDuration !== '0:00:00' ? manualDuration : null;
   if (!finalDuration) {
@@ -111,12 +128,19 @@ export async function autoAnalyzeSingleVideo(id: string, manualDuration?: string
   }
 
   if (finalDuration && finalDuration !== '0:00:00') {
-    await prisma.videoLibrary.update({
-      where: { id },
-      data: { duration: finalDuration }
-    });
-    revalidateVideoReports();
-    return { success: true, duration: finalDuration };
+    try {
+      const updated = await prisma.videoLibrary.update({
+        where: { id },
+        data: { duration: finalDuration }
+      });
+      if (!updated || getFallbackMetadata(updated)?.isFallback) {
+        return { success: false, error: 'Database unavailable: detected duration was not persisted.' };
+      }
+      revalidateVideoReports();
+      return { success: true, duration: finalDuration };
+    } catch (err: any) {
+      return { success: false, error: err?.message || 'Failed to persist video duration.' };
+    }
   }
 
   return { success: false, error: 'Could not auto-detect duration for this video.' };

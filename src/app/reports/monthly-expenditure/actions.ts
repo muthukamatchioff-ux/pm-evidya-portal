@@ -7,6 +7,7 @@ import {
   getCachedBudgetComponentsWithAnnexures,
 } from '@/lib/budgetMasterService';
 import { getAuthoritativeVideoLibrary } from '@/lib/videoCatalogService';
+import { getFallbackMetadata } from '@/lib/dbResilience';
 import { cachedQuery, CACHE_TAGS } from '@/lib/dataCache';
 
 export interface DrillDownVoucher {
@@ -82,6 +83,9 @@ export interface MonthlyExpenditureReportResult {
     type: 'total' | 'peak' | 'major' | 'output' | 'balance';
   }>;
   vouchers: DrillDownVoucher[];
+  dataSource?: 'database' | 'fallback';
+  isFallback?: boolean;
+  fallbackReason?: string;
 }
 
 const FISCAL_YEAR_2026_2027_MONTHS = [
@@ -1123,10 +1127,18 @@ export async function getMonthlyExpenditureReportData(filters?: {
   const effectiveMonths = selectedMonths.length > 0 ? selectedMonths : fullFiscalMonths;
 
   // Parallelize independent shared-cached fetches across budget, vouchers, and video metrics
-  const [liveVouchers, budgetMaster] = await Promise.all([
+  const [liveVouchers, budgetMaster, videoLibraryCheck] = await Promise.all([
     fetchLiveAnnexureVouchers(),
     getAuthoritativeSanctionedBudgets(),
+    getAuthoritativeVideoLibrary().catch(() => null),
   ]);
+  const usedVoucherFallback = liveVouchers.length === 0;
+  const videoFallbackMeta = getFallbackMetadata(videoLibraryCheck);
+  const reportIsFallback = Boolean(budgetMaster.isFallback || usedVoucherFallback || videoFallbackMeta?.isFallback);
+  const reportFallbackReason =
+    budgetMaster.fallbackReason ||
+    (usedVoucherFallback ? 'FALLBACK_VOUCHERS' : undefined) ||
+    videoFallbackMeta?.reason;
   const vouchers = liveVouchers.length > 0 ? liveVouchers : getAuthoritativeVouchers();
 
   // Construct PlanHead summaries for the 6 online components
@@ -1299,5 +1311,8 @@ export async function getMonthlyExpenditureReportData(filters?: {
     barChartData,
     keyInsights,
     vouchers,
+    dataSource: reportIsFallback ? 'fallback' : 'database',
+    isFallback: reportIsFallback,
+    ...(reportFallbackReason ? { fallbackReason: reportFallbackReason } : {}),
   };
 }

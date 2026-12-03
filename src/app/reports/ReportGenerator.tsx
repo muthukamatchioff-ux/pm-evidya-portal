@@ -32,23 +32,45 @@ const REPORT_TYPES = [
 export default function ReportGenerator() {
   const [dateFrom, setDateFrom] = useState('');
   const [dateTo, setDateTo] = useState('');
+  const [statusNotice, setStatusNotice] = useState<{ type: 'warning' | 'error'; message: string } | null>(null);
 
   const handleExportExcel = async (reportId: string) => {
+    setStatusNotice(null);
     try {
-      const data = await generateReportData(reportId, dateFrom, dateTo);
+      const res = await generateReportData(reportId, dateFrom, dateTo);
+      const data = Array.isArray(res) ? res : (res?.data || []);
+      const dataSource = Array.isArray(res) ? 'database' : res?.dataSource;
+      const isFallback = Array.isArray(res) ? false : Boolean(res?.isFallback);
+
+      if (dataSource === 'unavailable' || dataSource === 'unimplemented' || (!Array.isArray(res) && res?.success === false)) {
+        const msg = (!Array.isArray(res) && (res?.notice || res?.error)) || `Report "${reportId}" is unavailable from the database.`;
+        setStatusNotice({ type: 'error', message: msg });
+        alert(`${msg} No file was exported so unavailable sections are not mistaken for zero records.`);
+        return;
+      }
+
+      if (isFallback) {
+        const msg = (!Array.isArray(res) && res?.notice) || `LiveStore fallback active for "${reportId}"; exported rows are not verified live PostgreSQL records.`;
+        setStatusNotice({ type: 'warning', message: msg });
+        if (data.length === 0) {
+          alert(`${msg} (0 fallback rows available; not exported as genuine empty DB data.)`);
+          return;
+        }
+      }
+
       let sheetData = data;
-      
       if (data.length === 0) {
         sheetData = [{ Message: 'No records found for this period.' }];
       }
-      
+
       const XLSX = await import('xlsx');
       const ws = XLSX.utils.json_to_sheet(sheetData);
       const wb = XLSX.utils.book_new();
-      XLSX.utils.book_append_sheet(wb, ws, "Report");
+      XLSX.utils.book_append_sheet(wb, ws, isFallback ? "Fallback Store" : "Report");
       XLSX.writeFile(wb, `${reportId}_report_${new Date().toISOString().split('T')[0]}.xlsx`);
     } catch (err) {
       console.error(err);
+      setStatusNotice({ type: 'error', message: 'Error generating report data from database.' });
       alert('Error generating report data from database.');
     }
   };
@@ -59,6 +81,23 @@ export default function ReportGenerator() {
 
   return (
     <>
+      {statusNotice && (
+        <div
+          role={statusNotice.type === 'error' ? 'alert' : 'status'}
+          style={{
+            marginBottom: '16px',
+            padding: '10px 14px',
+            borderRadius: '8px',
+            backgroundColor: statusNotice.type === 'error' ? '#fef2f2' : '#fffbeb',
+            border: `1px solid ${statusNotice.type === 'error' ? '#fca5a5' : '#fcd34d'}`,
+            color: statusNotice.type === 'error' ? '#991b1b' : '#92400e',
+            fontSize: '13px',
+            fontWeight: 500
+          }}
+        >
+          {statusNotice.message}
+        </div>
+      )}
       <div className={styles.filters}>
         <div className={styles.filterGroup}>
           <label>Date From</label>

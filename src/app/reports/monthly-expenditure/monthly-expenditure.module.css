@@ -751,16 +751,16 @@
 
 /* Master Print Styles */
 @media print {
-  body {
+  :global(body):has(.container) {
     background: #ffffff !important;
     color: #000000 !important;
     font-size: 8pt !important;
   }
 
   /* Hide navigation, chrome, action buttons, toolbars, and modal */
-  :global(aside),
-  :global(header),
-  :global(nav),
+  :global(body):has(.container) :global(aside),
+  :global(body):has(.container) :global(header),
+  :global(body):has(.container) :global(nav),
   .btnExport,
   .btnGenerate,
   .headerActions,
@@ -771,9 +771,9 @@
   }
 
   /* Unconstrain viewport / containers */
-  :global(body),
-  :global(main),
-  :global(.main-content) {
+  :global(body):has(.container),
+  :global(body):has(.container) :global(main),
+  :global(body):has(.container) :global(.main-content) {
     overflow: visible !important;
     height: auto !important;
     min-height: auto !important;

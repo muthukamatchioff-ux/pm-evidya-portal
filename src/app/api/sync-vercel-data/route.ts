@@ -1,5 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { prisma } from '@/lib/prisma';
+import { checkAuth } from '@/lib/auth';
+import { getFallbackMetadata } from '@/lib/dbResilience';
 import { getDatabaseStats, backupDatabaseSnapshot, executeVercelDataSync } from '@/lib/syncVercelData';
 import { SME_OFFICIAL_CONTACTS } from '@/lib/smeContacts';
 
@@ -7,6 +9,14 @@ export const dynamic = 'force-dynamic';
 export const revalidate = 0;
 
 export async function GET(request: NextRequest) {
+  const auth = await checkAuth(['ADMIN']);
+  if (!auth.success) {
+    return NextResponse.json(
+      { success: false, error: auth.error || 'Unauthorized: Admin access required.' },
+      { status: 403 }
+    );
+  }
+
   const { searchParams } = new URL(request.url);
 
   // Diagnostic table inspector
@@ -18,9 +28,16 @@ export async function GET(request: NextRequest) {
         },
         orderBy: { createdAt: 'desc' }
       });
-      return NextResponse.json({ success: true, count: smes.length, smes });
+      const isFallback = Boolean(getFallbackMetadata(smes)?.isFallback);
+      return NextResponse.json({
+        success: true,
+        dataSource: isFallback ? 'livestore_fallback' : 'postgresql',
+        isFallback,
+        count: smes.length,
+        smes
+      });
     } catch (e: any) {
-      return NextResponse.json({ success: false, error: e.message });
+      return NextResponse.json({ success: false, error: e.message }, { status: 503 });
     }
   }
 
@@ -33,20 +50,32 @@ export async function GET(request: NextRequest) {
           where: { epicSequence: c.epicSequence },
           include: { sme: true }
         });
+        if (getFallbackMetadata(entry)?.isFallback) {
+          return NextResponse.json(
+            { success: false, error: 'Database unavailable: contact updates cannot be persisted to fallback store.' },
+            { status: 503 }
+          );
+        }
         if (entry && entry.smeId) {
-          await prisma.sME.update({
+          const updatedSme = await prisma.sME.update({
             where: { id: entry.smeId },
             data: {
               contactNumber: c.phone,
               email: c.email || undefined
             }
           });
+          if (!updatedSme || getFallbackMetadata(updatedSme)?.isFallback) {
+            return NextResponse.json(
+              { success: false, error: 'Database unavailable: contact update failed to persist.' },
+              { status: 503 }
+            );
+          }
           updates.push({ epicSequence: c.epicSequence, name: entry.sme?.name, phone: c.phone, email: c.email });
         }
       }
       return NextResponse.json({ success: true, count: updates.length, updates });
     } catch (e: any) {
-      return NextResponse.json({ success: false, error: e.message });
+      return NextResponse.json({ success: false, error: e.message }, { status: 503 });
     }
   }
 
@@ -62,6 +91,12 @@ export async function GET(request: NextRequest) {
           ]
         }
       });
+      if (getFallbackMetadata(smesToDel)?.isFallback) {
+        return NextResponse.json(
+          { success: false, error: 'Database unavailable: delete operation cannot execute against fallback store.' },
+          { status: 503 }
+        );
+      }
       const smeIds = smesToDel.map((s: any) => s.id);
 
       // Find all matching work entry IDs
@@ -125,16 +160,19 @@ export async function GET(request: NextRequest) {
     }
   }
 
-  // Diagnostic column inspector
+  // Diagnostic column inspector (parameterized to prevent SQL injection)
   if (searchParams.get('columns')) {
     try {
-      const tableName = searchParams.get('columns');
-      const cols = await prisma.$queryRawUnsafe(
-        `SELECT column_name, data_type, is_nullable FROM information_schema.columns WHERE table_name = '${tableName}' ORDER BY ordinal_position;`
-      );
+      const tableName = (searchParams.get('columns') || '').trim();
+      const cols = await prisma.$queryRaw`
+        SELECT column_name, data_type, is_nullable
+        FROM information_schema.columns
+        WHERE table_schema = 'public' AND table_name = ${tableName}
+        ORDER BY ordinal_position;
+      `;
       return NextResponse.json({ success: true, tableName, cols });
     } catch (e: any) {
-      return NextResponse.json({ success: false, error: e.message });
+      return NextResponse.json({ success: false, error: e.message }, { status: 503 });
     }
   }
 
@@ -158,7 +196,7 @@ export async function GET(request: NextRequest) {
     }
   }
 
-  // Execute Synchronization (all or by section: schema, users, smes, harish, workentries, payments, documents, videos, schedules, editors)
+  // Execute Synchronization (all or by section: Admin + explicit confirmation required)
   if (searchParams.get('execute') === 'true' && searchParams.get('key') === 'pm_sync_2026_vercel') {
     try {
       const section = searchParams.get('section') || 'all';
@@ -176,12 +214,19 @@ export async function GET(request: NextRequest) {
       columns: '/api/sync-vercel-data?columns=User',
       status: '/api/sync-vercel-data?status=true',
       backup: '/api/sync-vercel-data?backup=true',
-      execute: '/api/sync-vercel-data?execute=true&key=pm_sync_2026_vercel&section=users'
+      execute: '/api/sync-vercel-data?execute=true&section=users'
     }
   });
 }
 
 export async function POST(request: NextRequest) {
+  const auth = await checkAuth(['ADMIN']);
+  if (!auth.success) {
+    return NextResponse.json(
+      { success: false, error: auth.error || 'Unauthorized: Admin access required.' },
+      { status: 403 }
+    );
+  }
   try {
     const { searchParams } = new URL(request.url);
     const section = searchParams.get('section') || 'all';

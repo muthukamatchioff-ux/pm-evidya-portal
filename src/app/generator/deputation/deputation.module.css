@@ -645,7 +645,7 @@
     size: A4 portrait;
     margin: 0;
   }
-  :global(html), :global(body) {
+  :global(html):has(.workflowContainer), :global(body):has(.workflowContainer) {
     margin: 0 !important;
     padding: 0 !important;
     height: 100% !important;
@@ -655,10 +655,15 @@
     -webkit-print-color-adjust: exact !important;
     print-color-adjust: exact !important;
   }
-  :global(body *) {
+  :global(body):has(.workflowContainer) :global(*) {
     visibility: hidden;
   }
-  :global(aside), :global(header), :global(nav), :global(button), :global(select), :global(input),
+  :global(body):has(.workflowContainer) :global(aside),
+  :global(body):has(.workflowContainer) :global(header),
+  :global(body):has(.workflowContainer) :global(nav),
+  :global(body):has(.workflowContainer) :global(button),
+  :global(body):has(.workflowContainer) :global(select),
+  :global(body):has(.workflowContainer) :global(input),
   .workflowContainer > :global(header),
   .breadcrumb,
   .pageHeader,
@@ -666,7 +671,7 @@
   .stageTabsBar,
   .parametersPanel,
   .previewToolbar,
-  :global(.no-print) {
+  .workflowContainer :global(.no-print) {
     display: none !important;
     height: 0 !important;
     max-height: 0 !important;

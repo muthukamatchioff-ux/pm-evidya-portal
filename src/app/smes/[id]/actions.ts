@@ -1,6 +1,6 @@
 'use server';
 
-import { prisma } from '@/lib/prisma';
+import { prisma, getFallbackMetadata } from '@/lib/prisma';
 import { storage } from '@/lib/storage';
 import { revalidatePath } from 'next/cache';
 import { requireAuth, checkAuth, getEmail } from '@/lib/auth';
@@ -117,6 +117,13 @@ export async function uploadDocument(
           version: 1
         }
       });
+    }
+
+    if (!savedDoc || getFallbackMetadata(savedDoc)?.isFallback) {
+      return {
+        success: false,
+        error: 'Database unavailable: uploaded document metadata could not be saved to PostgreSQL.'
+      };
     }
 
     const userEmail = await getEmail();
@@ -291,9 +298,15 @@ export async function deleteSMEWorkEntry(entryId: string) {
     try { await prisma.payment.deleteMany({ where: { workEntryId: entryId } }); } catch (_) {}
 
     // Delete the work entry
-    await prisma.sMEWorkEntry.delete({
+    const deletedEntry = await prisma.sMEWorkEntry.delete({
       where: { id: entryId }
     });
+    if (!deletedEntry || getFallbackMetadata(deletedEntry)?.isFallback) {
+      return {
+        success: false,
+        error: 'Database unavailable: SME work entry deletion could not be persisted to PostgreSQL.'
+      };
+    }
 
     // Check if parent SME has any remaining work entries
     const remainingCount = await prisma.sMEWorkEntry.count({
@@ -339,26 +352,31 @@ export async function updateSmePaymentInline(workEntryId: string, totalAmount: n
       where: { workEntryId }
     });
 
-    if (existing) {
-      await prisma.payment.update({
-        where: { id: existing.id },
-        data: {
-          grossAmount: totalAmount,
-          totalAmount: totalAmount,
-          status: status,
-          ...(status === 'COMPLETED' || status === 'PAID' ? { paymentDate: new Date() } : {})
-        }
-      });
-    } else {
-      await prisma.payment.create({
-        data: {
-          workEntryId,
-          grossAmount: totalAmount,
-          totalAmount: totalAmount,
-          status: status,
-          ...(status === 'COMPLETED' || status === 'PAID' ? { paymentDate: new Date() } : {})
-        }
-      });
+    const savedPayment = existing
+      ? await prisma.payment.update({
+          where: { id: existing.id },
+          data: {
+            grossAmount: totalAmount,
+            totalAmount: totalAmount,
+            status: status,
+            ...(status === 'COMPLETED' || status === 'PAID' ? { paymentDate: new Date() } : {})
+          }
+        })
+      : await prisma.payment.create({
+          data: {
+            workEntryId,
+            grossAmount: totalAmount,
+            totalAmount: totalAmount,
+            status: status,
+            ...(status === 'COMPLETED' || status === 'PAID' ? { paymentDate: new Date() } : {})
+          }
+        });
+
+    if (!savedPayment || getFallbackMetadata(savedPayment)?.isFallback) {
+      return {
+        success: false,
+        error: 'Database unavailable: SME payment update could not be persisted to PostgreSQL.'
+      };
     }
 
     const userEmail = await getEmail();
@@ -423,6 +441,13 @@ export async function saveGeneratedDocumentRecord(
           version: 1
         }
       });
+    }
+
+    if (!savedDoc || getFallbackMetadata(savedDoc)?.isFallback) {
+      return {
+        success: false,
+        error: 'Database unavailable: generated document record could not be saved to PostgreSQL.'
+      };
     }
 
     const userEmail = await getEmail();

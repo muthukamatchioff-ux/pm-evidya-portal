@@ -1,11 +1,21 @@
 import { NextResponse } from 'next/server';
 import { syncTrackerIfNeeded } from '@/lib/syncTracker';
 import { prisma } from '@/lib/prisma';
+import { checkAuth } from '@/lib/auth';
+import { getFallbackMetadata } from '@/lib/dbResilience';
 
 export const dynamic = 'force-dynamic';
 export const revalidate = 0;
 
 export async function GET(request: Request) {
+  const auth = await checkAuth(['ADMIN']);
+  if (!auth.success) {
+    return NextResponse.json(
+      { success: false, error: auth.error || 'Unauthorized: Admin access required.' },
+      { status: 403 }
+    );
+  }
+
   const { searchParams } = new URL(request.url);
 
   // 1. Pre-Migration Staging Backup
@@ -13,11 +23,11 @@ export async function GET(request: Request) {
     try {
       const timestamp = new Date().toISOString();
       const [smeWorkEntries, smes, users, payments, videoLibs] = await Promise.all([
-        prisma.$queryRawUnsafe(`SELECT * FROM "SMEWorkEntry"`).catch(() => []),
-        prisma.$queryRawUnsafe(`SELECT * FROM "SME"`).catch(() => []),
-        prisma.$queryRawUnsafe(`SELECT id, email, name, role, status FROM "User"`).catch(() => []),
-        prisma.$queryRawUnsafe(`SELECT * FROM "Payment"`).catch(() => []),
-        prisma.$queryRawUnsafe(`SELECT * FROM "VideoLibrary"`).catch(() => [])
+        prisma.$queryRawUnsafe(`SELECT * FROM "SMEWorkEntry"`),
+        prisma.$queryRawUnsafe(`SELECT * FROM "SME"`),
+        prisma.$queryRawUnsafe(`SELECT id, email, name, role, status FROM "User"`),
+        prisma.$queryRawUnsafe(`SELECT * FROM "Payment"`),
+        prisma.$queryRawUnsafe(`SELECT * FROM "VideoLibrary"`)
       ]);
       return NextResponse.json({
         success: true,
@@ -36,12 +46,18 @@ export async function GET(request: Request) {
         }
       });
     } catch (e: any) {
-      return NextResponse.json({ success: false, error: e.message });
+      return NextResponse.json({ success: false, error: e.message }, { status: 503 });
     }
   }
 
-  // 2. Part 1 – Schema-Only Migration Execution
+  // 2. Part 1 – Schema-Only Migration Execution (strictly gated behind RUN_SYNC_DB=true)
   if (searchParams.get('part1_schema_migration') === 'true') {
+    if (process.env.RUN_SYNC_DB !== 'true') {
+      return NextResponse.json(
+        { success: false, error: 'Schema DDL execution via HTTP is disabled unless RUN_SYNC_DB=true.' },
+        { status: 403 }
+      );
+    }
     try {
       // Step A: Pre-migration checks
       const preColCheck = (await prisma.$queryRawUnsafe(
@@ -123,14 +139,20 @@ export async function GET(request: Request) {
     }
   }
 
-  // 3. Rollback Endpoint (Part 1 Only)
+  // 3. Rollback Endpoint (Part 1 Only — strictly gated behind RUN_SYNC_DB=true)
   if (searchParams.get('rollback_part1') === 'true') {
+    if (process.env.RUN_SYNC_DB !== 'true') {
+      return NextResponse.json(
+        { success: false, error: 'Destructive schema rollback via HTTP is disabled unless RUN_SYNC_DB=true.' },
+        { status: 403 }
+      );
+    }
     try {
       await prisma.$executeRawUnsafe(`ALTER TABLE "SMEWorkEntry" DROP COLUMN IF EXISTS "epicSequence";`);
       await prisma.$executeRawUnsafe(`DROP SEQUENCE IF EXISTS "SMEWorkEntry_epicSequence_seq";`);
       return NextResponse.json({ success: true, message: 'Rollback of Part 1 completed successfully.' });
     } catch (e: any) {
-      return NextResponse.json({ success: false, error: e.message });
+      return NextResponse.json({ success: false, error: e.message }, { status: 503 });
     }
   }
 
@@ -157,7 +179,7 @@ export async function GET(request: Request) {
         smeEntries
       });
     } catch (e: any) {
-      return NextResponse.json({ success: false, error: e.message });
+      return NextResponse.json({ success: false, error: e.message }, { status: 503 });
     }
   }
 
@@ -183,14 +205,17 @@ export async function GET(request: Request) {
       where: { id: { in: ['VID-001', 'VID-037', 'VID-067', 'VID-072', 'VID-076'] } },
       select: { id: true, title: true, videoLink: true, duration: true, trade: true }
     });
+    const isFallback = Boolean(getFallbackMetadata(sampleVideos)?.isFallback);
     return NextResponse.json({
       success: true,
+      dataSource: isFallback ? 'livestore_fallback' : 'postgresql',
+      isFallback,
       videoCount,
       shootCount,
       editorCount,
       linksCount,
       durationsCount,
-      isFullySynced: videoCount >= 76,
+      isFullySynced: !isFallback && videoCount >= 76,
       sampleVideos
     });
   }
@@ -200,6 +225,13 @@ export async function GET(request: Request) {
 }
 
 export async function POST(request: Request) {
+  const auth = await checkAuth(['ADMIN']);
+  if (!auth.success) {
+    return NextResponse.json(
+      { success: false, error: auth.error || 'Unauthorized: Admin access required.' },
+      { status: 403 }
+    );
+  }
   const result = await syncTrackerIfNeeded(prisma, true);
   return NextResponse.json(result);
 }

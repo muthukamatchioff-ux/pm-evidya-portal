@@ -16,7 +16,20 @@ type ProjectRow = {
   updatedAt: Date;
 };
 
-export default function ProjectsTable({ projects }: { projects: ProjectRow[] }) {
+export interface ProjectsDataSourceInfo {
+  source: 'database' | 'livestore_fallback' | 'unavailable';
+  isFallback: boolean;
+  reason?: string;
+  notice?: string;
+}
+
+export default function ProjectsTable({
+  projects,
+  dataSource
+}: {
+  projects: ProjectRow[];
+  dataSource?: ProjectsDataSourceInfo;
+}) {
   const [search, setSearch] = useState('');
   const [statusFilter, setStatusFilter] = useState('');
   const [currentPage, setCurrentPage] = useState(1);
@@ -44,6 +57,26 @@ export default function ProjectsTable({ projects }: { projects: ProjectRow[] }) 
 
   return (
     <>
+      {dataSource?.isFallback && (
+        <div
+          role="status"
+          style={{
+            margin: '16px 16px 0 16px',
+            padding: '10px 14px',
+            borderRadius: '8px',
+            backgroundColor: '#fffbeb',
+            border: '1px solid #fcd34d',
+            color: '#92400e',
+            fontSize: '13px',
+            fontWeight: 500
+          }}
+        >
+          <strong>
+            {dataSource.source === 'livestore_fallback' ? 'LiveStore Fallback Active:' : 'Projects Table Unavailable:'}
+          </strong>{' '}
+          {dataSource.notice || 'Showing fallback project records rather than live PostgreSQL rows.'}
+        </div>
+      )}
       <div className={styles.controls} style={{ padding: '16px' }}>
         <div className={styles.searchGroup}>
           <input 
