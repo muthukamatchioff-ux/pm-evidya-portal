@@ -9,11 +9,13 @@ import {
   formatDateDot,
   formatSingleSmeName,
   formatStageAReferenceNumber,
+  StageAValidationError,
 } from '@/lib/stageALetterFormatter';
 import {
   buildStageAPdfDocument,
   buildStageBPdfDocument,
   LetterheadPdfAssetPack,
+  measureStageAPdfFit,
 } from '@/lib/officialLetterheadPdf';
 import {
   buildApprovalLetterWordHtml,
@@ -132,41 +134,81 @@ describe('PM e-Vidya Stage A & Stage B Official Letterhead Revision', () => {
     );
   });
 
-  it('TEST 01, 02, 03 & 05: embeds Arimo Unicode TTF in 1-page Stage A PDF (never Times) and handles long text cleanly', () => {
+  it('TEST 01, 02, 03, 04 & 05: Stage A embeds Arimo TTF, preserves spacing/signature room, supports editable tradeOverride, and fits all long-content cases on 1 A4 page', () => {
     const assets = loadDiskAssets();
+    const baseFit = measureStageAPdfFit(sampleStageAParams, sampleSme, sampleEntry, assets);
+    expect(baseFit.fits).toBe(true);
+    expect(baseFit.tier.tier).toBe(0); // Default 9.5pt preserved when space is sufficient
+    expect(baseFit.tier.signatureDropMm).toBeGreaterThanOrEqual(20.8); // ~18-20mm handwritten signature gap
+
     const doc = buildStageAPdfDocument(sampleStageAParams, sampleSme, sampleEntry, assets);
     expect(doc.getNumberOfPages()).toBe(1);
 
     const bytes = Buffer.from(doc.output('arraybuffer'));
     const rawStr = bytes.toString('latin1');
     expect(rawStr.startsWith('%PDF-')).toBe(true);
-    // Uses ONLY embedded Apache-2.0 Arimo TTF fonts (/F15, /F16) in content stream (never Times /F5-/F8 or Helvetica /F1-/F4)
     expect(rawStr.includes('Arimo')).toBe(true);
     const usedTfFonts = Array.from(new Set(Array.from(rawStr.matchAll(/\/(F\d+)\s+[\d.]+\s+Tf/g), (m) => m[1]))).sort();
     expect(usedTfFonts).toEqual(['F15', 'F16']);
-    // Contains real text operators inside content stream (not a flat rasterized body image)
     expect(rawStr.includes('Tj')).toBe(true);
     expect(rawStr.includes('/I0 Do')).toBe(true);
 
-    // TEST 05: Long institution, trade, and multi-SME names paginate cleanly across pages
-    const longDoc = buildStageAPdfDocument(
-      {
-        ...sampleStageAParams,
-        recipientInst:
-          'Government Industrial Training Institute and Advanced Vocational Skill Development Research Centre of Excellence',
-        recipientLoc:
-          'Plot No. 42, Industrial Estate Phase-III, Guindy Institutional Area, Chennai, Tamil Nadu - 600032',
-        additionalSmes: Array.from({ length: 18 }, (_, i) => `Dr. Senior Faculty Member Name Number ${i + 2}`).join(
-          '\n'
-        ),
-      },
-      { name: 'Shri. Very Long Subject Matter Expert Name With Multiple Academic Credentials' },
-      { trade: 'Mechanical Electric Vehicle and Battery Diagnostic Technology' },
-      assets
+    // Editable tradeOverride overrides Subject & Body without "Trade Trade" and falls back cleanly when blank
+    const overrideModel = buildFormattedStageALetter(
+      { ...sampleStageAParams, tradeOverride: 'Electronic Mechanic Trade' },
+      sampleSme,
+      sampleEntry
     );
-    expect(longDoc.getNumberOfPages()).toBeGreaterThanOrEqual(2);
-    const longStr = Buffer.from(longDoc.output('arraybuffer')).toString('latin1');
-    expect(longStr.includes('Arimo')).toBe(true);
+    expect(overrideModel.subjectRest).toContain('for the trade Electronic Mechanic - Reg.');
+    expect(overrideModel.proposalSegments.map((s) => s.text).join('')).toContain('Electronic Mechanic Trade.');
+    expect(overrideModel.proposalSegments.map((s) => s.text).join('')).not.toContain('Trade Trade');
+    expect(
+      buildFormattedStageALetter({ ...sampleStageAParams, tradeOverride: '   ' }, sampleSme, sampleEntry).subjectRest
+    ).toContain('Mechanical Electric Vehicle');
+
+    // Case 2-6: Long SME + Long Institution/Address + Long Trade Override + Multiple SMEs + Extension -> single A4 page >= 8pt
+    const longCombinedParams = {
+      ...sampleStageAParams,
+      refNoSuffix: '108',
+      tradeOverride: 'Autonomous Electric Propulsion, High-Voltage Power Electronics & Battery Diagnostic Systems',
+      recipientInst:
+        'Government Industrial Training Institute and Advanced Vocational Skill Development Research Centre of Excellence, Wing II',
+      recipientLoc:
+        'Plot No. 42, Industrial Estate Phase-III, Guindy Institutional Area, Opposite Metro Hub, Chennai, Tamil Nadu - 600032',
+      additionalSmes: Array.from(
+        { length: 5 },
+        (_, i) => `Dr. Senior Vocational Expert Faculty Member Name Number ${i + 2}`
+      ).join('\n'),
+      isExtension: true,
+      reasonForExtension: 'curriculum alignment and studio recording completion',
+      extensionDate: '31.12.2026',
+    };
+    const longSme = { name: 'Prof. Venkatasubramanian Krishnamoorthy Raja Senior Consultant' };
+    const longFit = measureStageAPdfFit(longCombinedParams, longSme, sampleEntry, assets);
+    expect(longFit.fits).toBe(true);
+    expect(longFit.tier.bodyFontPt).toBeGreaterThanOrEqual(8);
+    expect(longFit.tier.signatureDropMm).toBeGreaterThanOrEqual(20.8);
+
+    const longDoc = buildStageAPdfDocument(longCombinedParams, longSme, sampleEntry, assets);
+    expect(longDoc.getNumberOfPages()).toBe(1);
+
+    // Unreasonably huge content exceeding >=8pt 1-page capacity throws StageAValidationError instead of spilling onto Page 2
+    expect(() =>
+      buildStageAPdfDocument(
+        {
+          ...longCombinedParams,
+          additionalSmes: Array.from({ length: 35 }, (_, i) => `Dr. Faculty Overflow Entry ${i + 1}`).join('\n'),
+        },
+        longSme,
+        sampleEntry,
+        assets
+      )
+    ).toThrow(StageAValidationError);
+
+    // Word export includes signature gap >= 51pt (~18mm+) and updated Stage A ref margin
+    const longWord = buildApprovalLetterWordHtml(longCombinedParams, longSme, sampleEntry);
+    expect(longWord).toContain('Autonomous Electric Propulsion');
+    expect(longWord).toMatch(/height:\s*5\dpt/);
   });
 
   it('TEST 03 & TEST 06: Stage B Work Completion restores ₹ Unicode font (Tinos), supports multi-page topics, and isolates Stage C', () => {

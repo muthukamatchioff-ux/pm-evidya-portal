@@ -15,6 +15,7 @@ export interface StageAParameters {
   recipientLoc: string;
   salutation?: string;
   additionalSmes?: string;
+  tradeOverride?: string;
   duration: string;
   startDate: string;
   shootingLocation?: string;

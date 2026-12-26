@@ -136,6 +136,14 @@ describe('PM e-Vidya Stage A & Stage B UI Preview, Download, Print & Save Integr
     );
     expect(document.body.textContent || '').toContain('Shri. TARAKESWAR DONEPUDI');
 
+    // Editable Trade Name pre-populates existing trade, updates preview live, and saves via tradeOverride without mutating Stage B/C
+    const tradeInput = screen.getByLabelText('Trade Name') as HTMLInputElement;
+    expect(tradeInput.placeholder).toBe('Enter Trade Name');
+    expect(tradeInput.value).toBe('Mechanical Electric Vehicle');
+    fireEvent.change(tradeInput, { target: { value: 'Solar Technician Electrical' } });
+    expect(document.body.textContent || '').toContain('Solar Technician Electrical Trade');
+    expect(document.body.textContent || '').toContain('for the trade Solar Technician Electrical - Reg.');
+
     // Stage A Print, PDF, DOCX, Save
     fireEvent.click(screen.getByRole('button', { name: /Print/i }));
     expect(window.print).toHaveBeenCalledTimes(1);
@@ -151,15 +159,20 @@ describe('PM e-Vidya Stage A & Stage B UI Preview, Download, Print & Save Integr
       expect(mockSaveCommunicationsStage).toHaveBeenCalledWith(
         'we-sample-1',
         'STAGE_A',
-        expect.objectContaining({ refNoPrefix: 'NIMI/MS/T-11022/MM/' })
+        expect.objectContaining({
+          refNoPrefix: 'NIMI/MS/T-11022/MM/',
+          tradeOverride: 'Solar Technician Electrical',
+        })
       )
     );
 
-    // Switch to Stage B -> new letterhead + preserved Work Completion body
+    // Switch to Stage B -> original entry trade ('Mechanical Electric Vehicle') & Work Completion body preserved
     fireEvent.click(screen.getByRole('button', { name: /STAGE B: Work Completion/i }));
     expect(screen.getAllByTestId('official-letterhead-header').length).toBe(1);
     expect(screen.getAllByTestId('official-letterhead-footer').length).toBe(1);
     const stageBText = document.body.textContent || '';
+    expect(stageBText).toContain('Mechanical Electric Vehicle');
+    expect(stageBText).not.toContain('Solar Technician Electrical');
     expect(stageBText).toContain('Work Completion Certificate');
     expect(stageBText).toContain('SME DECLARATION');
     expect(stageBText).toContain('NIMI VERIFICATION');

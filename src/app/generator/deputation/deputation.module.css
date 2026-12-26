@@ -570,6 +570,17 @@
   font-family: 'ArimoLocal', Arial, 'Nirmala UI', sans-serif !important;
 }
 
+@media print {
+  .stageADocPage {
+    min-height: 296mm !important;
+    height: 296.5mm !important;
+    page-break-inside: avoid !important;
+    page-break-after: avoid !important;
+    break-inside: avoid !important;
+    break-after: avoid !important;
+  }
+}
+
 .watermarkDraft {
   position: absolute;
   top: 40%;

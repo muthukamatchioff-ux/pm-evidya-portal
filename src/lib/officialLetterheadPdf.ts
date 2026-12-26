@@ -2,9 +2,14 @@ import { jsPDF } from 'jspdf';
 import {
   buildFormattedStageALetter,
   formatDateDot,
+  FormattedStageALetterModel,
+  STAGE_A_FIT_TIERS,
+  STAGE_A_OVERFLOW_MESSAGE,
   StageADataInput,
   StageAEntryInput,
+  StageAFitTierSpec,
   StageASmeInput,
+  StageAValidationError,
   TextSegment,
 } from '@/lib/stageALetterFormatter';
 import {
@@ -33,6 +38,7 @@ const A4_WIDTH_MM = 210;
 const PAGE_MARGIN_X_MM = 15.24;
 const CONTENT_WIDTH_MM = A4_WIDTH_MM - PAGE_MARGIN_X_MM * 2; // 179.52mm
 const HEADER_RULE_Y_MM = 56.8;
+const STAGE_A_START_Y_MM = 62.0; // ~2.6mm clear gap below blue header rule (1 blank line removed)
 const BODY_START_Y_MM = 65.4;
 const FOOTER_RULE_Y_MM = 263.8;
 const BODY_MAX_Y_MM = 261.8;
@@ -362,16 +368,28 @@ function layoutMixedLines(
 }
 
 class PdfFlowCursor {
-  public y = BODY_START_Y_MM;
+  public y: number;
   constructor(
     public readonly doc: jsPDF,
-    private readonly assets: LetterheadPdfAssetPack
+    private readonly assets: LetterheadPdfAssetPack,
+    options?: {
+      startY?: number;
+      disablePageBreak?: boolean;
+      skipDecoration?: boolean;
+    }
   ) {
-    drawOfficialPdfHeader(doc, assets);
-    drawOfficialPdfFooter(doc, assets);
+    this.y = options?.startY ?? BODY_START_Y_MM;
+    this.disablePageBreak = Boolean(options?.disablePageBreak);
+    if (!options?.skipDecoration) {
+      drawOfficialPdfHeader(doc, assets);
+      drawOfficialPdfFooter(doc, assets);
+    }
   }
 
+  private readonly disablePageBreak: boolean;
+
   public ensureSpace(neededMm: number): void {
+    if (this.disablePageBreak) return;
     if (this.y + neededMm > BODY_MAX_Y_MM) {
       this.doc.addPage();
       drawOfficialPdfHeader(this.doc, this.assets);
@@ -481,43 +499,45 @@ class PdfFlowCursor {
   }
 }
 
-export function buildStageAPdfDocument(
-  params: StageADataInput,
-  sme: StageASmeInput | null | undefined,
-  entry: StageAEntryInput | null | undefined,
-  assets: LetterheadPdfAssetPack = {}
-): jsPDF {
-  const doc = new jsPDF({ unit: 'mm', format: 'a4', orientation: 'portrait' });
-  const hasArimo = registerUnicodeFontFamily(doc, 'Arimo', 'Arimo', assets.arimoRegular, assets.arimoBold);
-  const cursor = new PdfFlowCursor(doc, assets);
-  const model = buildFormattedStageALetter(params, sme, entry);
+function renderStageAWithTier(
+  doc: jsPDF,
+  model: FormattedStageALetterModel,
+  tier: StageAFitTierSpec,
+  hasArimo: boolean,
+  assets: LetterheadPdfAssetPack,
+  skipDecoration: boolean
+): number {
+  const cursor = new PdfFlowCursor(doc, assets, {
+    startY: STAGE_A_START_Y_MM,
+    disablePageBreak: true,
+    skipDecoration,
+  });
   const font = hasArimo ? 'Arimo' : 'helvetica';
-  const bodySize = 9.5;
-  const lineH = 4.42;
+  const bodySize = tier.bodyFontPt;
+  const lineH = tier.lineHeightMm;
 
-  // 1. Reference Number & Date
-  cursor.ensureSpace(6);
+  // 1. Reference Number & Date (~2.6mm clear below #28277E header separator)
   doc.setTextColor(...BLACK_RGB);
   doc.setFont(font, 'bold');
-  doc.setFontSize(10);
+  doc.setFontSize(tier.refFontPt);
   doc.text(toPdfSafeText(model.referenceNumber, hasArimo), PAGE_MARGIN_X_MM, cursor.y);
   doc.text(toPdfSafeText(model.letterDateText, hasArimo), A4_WIDTH_MM - PAGE_MARGIN_X_MM - 18, cursor.y, {
     align: 'right',
   });
-  cursor.y += 9.5;
+  cursor.y += tier.refGapMm;
 
   // 2. Recipient Block (Bold)
   for (const rLine of model.recipientLines) {
     cursor.drawMixedParagraph([{ text: rLine, bold: true }], {
       fontFamily: font,
-      fontSizePt: 10,
-      lineHeightMm: 4.6,
+      fontSizePt: tier.refFontPt,
+      lineHeightMm: Math.max(3.8, lineH + 0.15),
       justify: false,
       afterSpacingMm: 0,
       preserveUnicode: hasArimo,
     });
   }
-  cursor.y += 5.8;
+  cursor.y += tier.recipGapMm;
 
   // 3. Subject Line
   cursor.drawMixedParagraph(
@@ -527,10 +547,10 @@ export function buildStageAPdfDocument(
     ],
     {
       fontFamily: font,
-      fontSizePt: 10,
-      lineHeightMm: 4.6,
+      fontSizePt: tier.subjFontPt,
+      lineHeightMm: Math.max(3.8, lineH + 0.15),
       justify: false,
-      afterSpacingMm: 4.6,
+      afterSpacingMm: tier.subjGapMm,
       preserveUnicode: hasArimo,
     }
   );
@@ -541,7 +561,7 @@ export function buildStageAPdfDocument(
     fontSizePt: bodySize,
     lineHeightMm: lineH,
     justify: true,
-    afterSpacingMm: 4.0,
+    afterSpacingMm: tier.paraGapMm,
     preserveUnicode: hasArimo,
   });
 
@@ -551,20 +571,20 @@ export function buildStageAPdfDocument(
     fontSizePt: bodySize,
     lineHeightMm: lineH,
     justify: true,
-    afterSpacingMm: 4.0,
+    afterSpacingMm: tier.paraGapMm,
     preserveUnicode: hasArimo,
   });
 
-  // 6. Numbered SME List (Bold, Indented 12.7mm matching reference X=27.94mm)
+  // 6. Numbered SME List (Bold, adaptive indent)
   model.smeList.forEach((smeName, idx) => {
     cursor.drawMixedParagraph([{ text: `${idx + 1}.  ${smeName}`, bold: true }], {
-      x: PAGE_MARGIN_X_MM + 12.7,
-      maxWidth: CONTENT_WIDTH_MM - 12.7,
+      x: PAGE_MARGIN_X_MM + tier.listIndentMm,
+      maxWidth: CONTENT_WIDTH_MM - tier.listIndentMm,
       fontFamily: font,
       fontSizePt: bodySize,
       lineHeightMm: lineH,
       justify: false,
-      afterSpacingMm: idx === model.smeList.length - 1 ? 4.2 : 0.7,
+      afterSpacingMm: idx === model.smeList.length - 1 ? tier.listAfterGapMm : tier.listItemGapMm,
       preserveUnicode: hasArimo,
     });
   });
@@ -575,7 +595,7 @@ export function buildStageAPdfDocument(
     fontSizePt: bodySize,
     lineHeightMm: lineH,
     justify: true,
-    afterSpacingMm: 4.0,
+    afterSpacingMm: tier.paraGapMm,
     preserveUnicode: hasArimo,
   });
 
@@ -585,7 +605,7 @@ export function buildStageAPdfDocument(
     fontSizePt: bodySize,
     lineHeightMm: lineH,
     justify: true,
-    afterSpacingMm: 4.0,
+    afterSpacingMm: tier.paraGapMm,
     preserveUnicode: hasArimo,
   });
 
@@ -595,20 +615,21 @@ export function buildStageAPdfDocument(
     fontSizePt: bodySize,
     lineHeightMm: lineH,
     justify: true,
-    afterSpacingMm: 3.6,
+    afterSpacingMm: Math.max(1.2, tier.paraGapMm - 0.4),
     preserveUnicode: hasArimo,
   });
 
   // 10. Agencies Numbered List (1-4)
   model.agencies.forEach((agency, idx) => {
     cursor.drawMixedParagraph([{ text: `${idx + 1}.  ${agency}`, bold: false }], {
-      x: PAGE_MARGIN_X_MM + 12.7,
-      maxWidth: CONTENT_WIDTH_MM - 12.7,
+      x: PAGE_MARGIN_X_MM + tier.listIndentMm,
+      maxWidth: CONTENT_WIDTH_MM - tier.listIndentMm,
       fontFamily: font,
       fontSizePt: bodySize,
       lineHeightMm: lineH,
       justify: false,
-      afterSpacingMm: idx === model.agencies.length - 1 ? 4.2 : 0.4,
+      afterSpacingMm:
+        idx === model.agencies.length - 1 ? tier.listAfterGapMm : Math.min(0.4, tier.listItemGapMm),
       preserveUnicode: hasArimo,
     });
   });
@@ -619,23 +640,79 @@ export function buildStageAPdfDocument(
     fontSizePt: bodySize,
     lineHeightMm: lineH,
     justify: true,
-    afterSpacingMm: 5.5,
+    afterSpacingMm: tier.closingGapMm,
     preserveUnicode: hasArimo,
   });
 
-  // 12. Regards & Signatory centered on right block matching reference template
-  cursor.ensureSpace(16);
+  // 12. Regards + reserved 18-20mm handwritten signature space + Signatory (never collapsed)
   const sigCenterX = A4_WIDTH_MM - PAGE_MARGIN_X_MM - 13;
   doc.setFont(font, 'bold');
   doc.setFontSize(bodySize);
   doc.text(toPdfSafeText(model.regardsText, hasArimo), sigCenterX, cursor.y, {
     align: 'center',
   });
-  cursor.y += 14.0;
+  cursor.y += tier.signatureDropMm;
   doc.text(toPdfSafeText(model.signatoryText, hasArimo), sigCenterX, cursor.y, {
     align: 'center',
   });
 
+  return cursor.y;
+}
+
+export interface StageAPdfFitResult {
+  fits: boolean;
+  tier: StageAFitTierSpec;
+  finalYMm: number;
+  overflowMessage?: string;
+}
+
+export function measureStageAPdfFit(
+  params: StageADataInput,
+  sme: StageASmeInput | null | undefined,
+  entry: StageAEntryInput | null | undefined,
+  assets: LetterheadPdfAssetPack = {}
+): StageAPdfFitResult {
+  const model = buildFormattedStageALetter(params, sme, entry);
+  for (const tier of STAGE_A_FIT_TIERS) {
+    const probeDoc = new jsPDF({ unit: 'mm', format: 'a4', orientation: 'portrait' });
+    const hasArimo = registerUnicodeFontFamily(probeDoc, 'Arimo', 'Arimo', assets.arimoRegular, assets.arimoBold);
+    const endY = renderStageAWithTier(probeDoc, model, tier, hasArimo, assets, true);
+    if (endY <= BODY_MAX_Y_MM) {
+      return { fits: true, tier, finalYMm: endY };
+    }
+  }
+  const lastTier = STAGE_A_FIT_TIERS[STAGE_A_FIT_TIERS.length - 1];
+  const fallbackProbe = new jsPDF({ unit: 'mm', format: 'a4', orientation: 'portrait' });
+  const hasArimo = registerUnicodeFontFamily(
+    fallbackProbe,
+    'Arimo',
+    'Arimo',
+    assets.arimoRegular,
+    assets.arimoBold
+  );
+  const finalYMm = renderStageAWithTier(fallbackProbe, model, lastTier, hasArimo, assets, true);
+  return {
+    fits: false,
+    tier: lastTier,
+    finalYMm,
+    overflowMessage: STAGE_A_OVERFLOW_MESSAGE,
+  };
+}
+
+export function buildStageAPdfDocument(
+  params: StageADataInput,
+  sme: StageASmeInput | null | undefined,
+  entry: StageAEntryInput | null | undefined,
+  assets: LetterheadPdfAssetPack = {}
+): jsPDF {
+  const fit = measureStageAPdfFit(params, sme, entry, assets);
+  if (!fit.fits) {
+    throw new StageAValidationError(fit.overflowMessage || STAGE_A_OVERFLOW_MESSAGE);
+  }
+  const doc = new jsPDF({ unit: 'mm', format: 'a4', orientation: 'portrait' });
+  const hasArimo = registerUnicodeFontFamily(doc, 'Arimo', 'Arimo', assets.arimoRegular, assets.arimoBold);
+  const model = buildFormattedStageALetter(params, sme, entry);
+  renderStageAWithTier(doc, model, fit.tier, hasArimo, assets, false);
   return doc;
 }
 

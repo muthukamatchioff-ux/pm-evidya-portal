@@ -1,4 +1,11 @@
-import { buildFormattedStageALetter, TextSegment } from '@/lib/stageALetterFormatter';
+import {
+  buildFormattedStageALetter,
+  estimateStageAFitResult,
+  STAGE_A_FIT_TIERS,
+  STAGE_A_OVERFLOW_MESSAGE,
+  StageAValidationError,
+  TextSegment,
+} from '@/lib/stageALetterFormatter';
 
 /**
  * MHTML Document Export Utility for Microsoft Word (.doc)
@@ -295,69 +302,95 @@ function renderSegmentsHtml(segments: TextSegment[]): string {
 /**
  * Builds Word HTML for Stage A: Approval Letter (Revised Official Reference Layout)
  */
-export function buildApprovalLetterWordHtml(params: any, sme: any, entry: any): string {
+export function buildApprovalLetterWordHtml(
+  params: any,
+  sme: any,
+  entry: any,
+  explicitFitTier?: number
+): string {
   const model = buildFormattedStageALetter(params || {}, sme, entry);
+  // Word's 2-row letterhead & footer tables use slightly more height (~182mm budget for body)
+  const est = estimateStageAFitResult(model, 182.0);
+  if (explicitFitTier === undefined && !est.fits) {
+    throw new StageAValidationError(STAGE_A_OVERFLOW_MESSAGE);
+  }
+  const tierIndex =
+    explicitFitTier !== undefined
+      ? Math.min(Math.max(explicitFitTier, est.tier.tier), STAGE_A_FIT_TIERS.length - 1)
+      : est.tier.tier;
+  const tier = STAGE_A_FIT_TIERS[tierIndex];
+
+  const refPt = `${tier.refFontPt}pt`;
+  const bodyPt = `${tier.bodyFontPt}pt`;
+  const lh = String(tier.wordLineHeight);
+  const pBot = `${tier.wordParaBottomPt}pt`;
+  const headGap = `${tier.wordHeadGapPt}pt`;
+  const subjGap = `${tier.wordSubjGapPt}pt`;
+  const listIndent = `${tier.wordListIndentPt}pt`;
+  const sigGap = `${tier.wordSignatureGapPt}pt`;
 
   return `
     ${buildOfficialLetterheadWordHeader()}
 
-    <table style="width: 100%; border: none; margin-bottom: 7pt; font-family: Arial, sans-serif; font-size: 10pt; font-weight: bold; color: #000000;">
-      <tr>
-        <td align="left" style="border: none;">${escapeHtml(model.referenceNumber)}</td>
-        <td align="right" style="border: none;">${escapeHtml(model.letterDateText)}</td>
-      </tr>
-    </table>
+    <div style="margin-top: -3pt;">
+      <table style="width: 100%; border: none; margin-bottom: ${headGap}; font-family: Arial, sans-serif; font-size: ${refPt}; font-weight: bold; color: #000000;">
+        <tr>
+          <td align="left" style="border: none;">${escapeHtml(model.referenceNumber)}</td>
+          <td align="right" style="border: none;">${escapeHtml(model.letterDateText)}</td>
+        </tr>
+      </table>
 
-    <div style="margin-bottom: 7pt; line-height: 1.32; font-family: Arial, sans-serif; font-size: 10pt; font-weight: bold; color: #000000;">
-      ${model.recipientLines.map((line) => `<div>${escapeHtml(line)}</div>`).join('')}
+      <div style="margin-bottom: ${headGap}; line-height: ${lh}; font-family: Arial, sans-serif; font-size: ${refPt}; font-weight: bold; color: #000000;">
+        ${model.recipientLines.map((line) => `<div>${escapeHtml(line)}</div>`).join('')}
+      </div>
+
+      <p style="margin-bottom: ${subjGap}; line-height: ${lh}; font-family: Arial, sans-serif; font-size: ${refPt}; text-align: left; color: #000000;">
+        <strong>${escapeHtml(model.subjectPrefix)}</strong> ${escapeHtml(model.subjectRest)}
+      </p>
+
+      <p style="margin-bottom: ${pBot}; line-height: ${lh}; font-family: Arial, sans-serif; font-size: ${bodyPt}; text-align: justify; color: #000000;">
+        ${escapeHtml(model.introParagraph)}
+      </p>
+
+      <p style="margin-bottom: ${pBot}; line-height: ${lh}; font-family: Arial, sans-serif; font-size: ${bodyPt}; text-align: justify; color: #000000;">
+        ${renderSegmentsHtml(model.proposalSegments)}
+      </p>
+
+      <div style="margin: 3pt 0 ${pBot} ${listIndent}; line-height: ${lh}; font-family: Arial, sans-serif; font-size: ${bodyPt}; font-weight: bold; color: #000000;">
+        ${model.smeList.map((name, idx) => `<div>${idx + 1}.&nbsp;&nbsp;${escapeHtml(name)}</div>`).join('')}
+      </div>
+
+      <p style="margin-bottom: ${pBot}; line-height: ${lh}; font-family: Arial, sans-serif; font-size: ${bodyPt}; text-align: justify; color: #000000;">
+        ${renderSegmentsHtml(model.scheduleSegments)}
+      </p>
+
+      <p style="margin-bottom: ${pBot}; line-height: ${lh}; font-family: Arial, sans-serif; font-size: ${bodyPt}; text-align: justify; color: #000000;">
+        ${renderSegmentsHtml(model.supportSegments)}
+      </p>
+
+      <p style="margin-bottom: ${Math.max(1, tier.wordParaBottomPt - 1)}pt; line-height: ${lh}; font-family: Arial, sans-serif; font-size: ${bodyPt}; text-align: justify; color: #000000;">
+        ${renderSegmentsHtml(model.remunerationSegments)}
+      </p>
+
+      <div style="margin: 2pt 0 ${pBot} ${listIndent}; line-height: ${lh}; font-family: Arial, sans-serif; font-size: ${bodyPt}; color: #000000;">
+        ${model.agencies.map((agency, idx) => `<div>${idx + 1}.&nbsp;&nbsp;${escapeHtml(agency)}</div>`).join('')}
+      </div>
+
+      <p style="margin-bottom: ${headGap}; line-height: ${lh}; font-family: Arial, sans-serif; font-size: ${bodyPt}; text-align: justify; color: #000000;">
+        ${escapeHtml(model.closingParagraph)}
+      </p>
+
+      <table style="width: 100%; border: none; margin-top: 3pt; margin-bottom: 1pt; font-family: Arial, sans-serif; color: #000000;">
+        <tr>
+          <td style="width: 55%; border: none;"></td>
+          <td style="width: 45%; text-align: right; border: none; font-size: ${bodyPt}; font-weight: bold; line-height: 1.28;">
+            <div>${escapeHtml(model.regardsText)}</div>
+            <div style="height: ${sigGap}; line-height: ${sigGap}; font-size: ${sigGap};">&nbsp;</div>
+            <div>${escapeHtml(model.signatoryText)}</div>
+          </td>
+        </tr>
+      </table>
     </div>
-
-    <p style="margin-bottom: 7pt; line-height: 1.32; font-family: Arial, sans-serif; font-size: 10pt; text-align: left; color: #000000;">
-      <strong>${escapeHtml(model.subjectPrefix)}</strong> ${escapeHtml(model.subjectRest)}
-    </p>
-
-    <p style="margin-bottom: 6pt; line-height: 1.32; font-family: Arial, sans-serif; font-size: 9.5pt; text-align: justify; color: #000000;">
-      ${escapeHtml(model.introParagraph)}
-    </p>
-
-    <p style="margin-bottom: 6pt; line-height: 1.32; font-family: Arial, sans-serif; font-size: 9.5pt; text-align: justify; color: #000000;">
-      ${renderSegmentsHtml(model.proposalSegments)}
-    </p>
-
-    <div style="margin: 4pt 0 6pt 32pt; line-height: 1.32; font-family: Arial, sans-serif; font-size: 9.5pt; font-weight: bold; color: #000000;">
-      ${model.smeList.map((name, idx) => `<div>${idx + 1}.&nbsp;&nbsp;${escapeHtml(name)}</div>`).join('')}
-    </div>
-
-    <p style="margin-bottom: 6pt; line-height: 1.32; font-family: Arial, sans-serif; font-size: 9.5pt; text-align: justify; color: #000000;">
-      ${renderSegmentsHtml(model.scheduleSegments)}
-    </p>
-
-    <p style="margin-bottom: 6pt; line-height: 1.32; font-family: Arial, sans-serif; font-size: 9.5pt; text-align: justify; color: #000000;">
-      ${renderSegmentsHtml(model.supportSegments)}
-    </p>
-
-    <p style="margin-bottom: 5pt; line-height: 1.32; font-family: Arial, sans-serif; font-size: 9.5pt; text-align: justify; color: #000000;">
-      ${renderSegmentsHtml(model.remunerationSegments)}
-    </p>
-
-    <div style="margin: 3pt 0 6pt 32pt; line-height: 1.32; font-family: Arial, sans-serif; font-size: 9.5pt; color: #000000;">
-      ${model.agencies.map((agency, idx) => `<div>${idx + 1}.&nbsp;&nbsp;${escapeHtml(agency)}</div>`).join('')}
-    </div>
-
-    <p style="margin-bottom: 7pt; line-height: 1.32; font-family: Arial, sans-serif; font-size: 9.5pt; text-align: justify; color: #000000;">
-      ${escapeHtml(model.closingParagraph)}
-    </p>
-
-    <table style="width: 100%; border: none; margin-top: 5pt; margin-bottom: 2pt; font-family: Arial, sans-serif; color: #000000;">
-      <tr>
-        <td style="width: 55%; border: none;"></td>
-        <td style="width: 45%; text-align: right; border: none; font-size: 9.5pt; font-weight: bold; line-height: 1.3;">
-          <div>${escapeHtml(model.regardsText)}</div>
-          <div style="height: 20pt;">&nbsp;</div>
-          <div>${escapeHtml(model.signatoryText)}</div>
-        </td>
-      </tr>
-    </table>
 
     ${buildOfficialLetterheadWordFooter()}
   `;

@@ -20,7 +20,14 @@ import {
   buildRemunerationWordHtml
 } from '@/lib/mhtmlDocxExport';
 import { OfficialHeader, OfficialFooter } from '@/components/OfficialLetterhead';
-import { buildFormattedStageALetter, splitSalutationAndName } from '@/lib/stageALetterFormatter';
+import {
+  buildFormattedStageALetter,
+  estimateStageAFitResult,
+  splitSalutationAndName,
+  STAGE_A_FIT_TIERS,
+  STAGE_A_OVERFLOW_MESSAGE,
+  StageAValidationError,
+} from '@/lib/stageALetterFormatter';
 
 interface DeputationClientProps {
   initialWorkEntries: any[];
@@ -244,6 +251,7 @@ export default function DeputationClient({
     recipientLoc: '',
     salutation: 'Shri.',
     additionalSmes: '',
+    tradeOverride: '',
     duration: '02 weeks',
     startDate: new Date().toISOString().split('T')[0],
     shootingLocation: 'NIMI, Chennai',
@@ -256,6 +264,8 @@ export default function DeputationClient({
   const [isSavingA, setIsSavingA] = useState(false);
   const [hasSavedDocA, setHasSavedDocA] = useState(false);
   const [docALastSavedAt, setDocALastSavedAt] = useState<string | null>(null);
+  const [stageAFitTier, setStageAFitTier] = useState<number>(0);
+  const [stageAFitOverflow, setStageAFitOverflow] = useState<boolean>(false);
 
   // Stage B State
   const [stageBParams, setStageBParams] = useState<StageBParameters>({
@@ -330,6 +340,7 @@ export default function DeputationClient({
         refNoSuffix: dbRecordA.params.refNoSuffix ?? '',
         salutation: dbRecordA.params.salutation ?? parsedSal.salutation,
         additionalSmes: dbRecordA.params.additionalSmes ?? '',
+        tradeOverride: dbRecordA.params.tradeOverride ?? selectedEntry.trade ?? '',
         shootingLocation: dbRecordA.params.shootingLocation || 'NIMI, Chennai',
       };
       setStageAParams(normalizedA);
@@ -344,6 +355,7 @@ export default function DeputationClient({
         refNoSuffix: cachedA.refNoSuffix ?? '',
         salutation: cachedA.salutation ?? parsedSal.salutation,
         additionalSmes: cachedA.additionalSmes ?? '',
+        tradeOverride: cachedA.tradeOverride ?? selectedEntry.trade ?? '',
         shootingLocation: cachedA.shootingLocation || 'NIMI, Chennai',
       });
       setHasSavedDocA(true);
@@ -436,6 +448,42 @@ export default function DeputationClient({
     }
   }, [selectedEntryId, entries]);
 
+  // Reset Stage A single-page auto-fit tier whenever Stage A inputs or selected SME changes
+  useEffect(() => {
+    setStageAFitTier(0);
+    setStageAFitOverflow(false);
+  }, [stageAParams, selectedEntryId, activeStage]);
+
+  // Measure actual rendered Stage A height and compact progressively down to min 8pt if needed
+  useEffect(() => {
+    if (activeStage !== 'STAGE_A' || !selectedEntry) return;
+    const el = approvalPrintRef.current;
+    if (!el) return;
+
+    const pageWidthPx = el.offsetWidth;
+    const oneA4PagePx = pageWidthPx > 0 ? Math.floor((pageWidthPx / 210) * 297) : 0;
+
+    if (pageWidthPx > 0 && oneA4PagePx > 0) {
+      if (el.scrollHeight > oneA4PagePx + 2) {
+        if (stageAFitTier < STAGE_A_FIT_TIERS.length - 1) {
+          setStageAFitTier((prev) => Math.min(prev + 1, STAGE_A_FIT_TIERS.length - 1));
+        } else {
+          setStageAFitOverflow(true);
+        }
+      }
+      return;
+    }
+
+    const est = estimateStageAFitResult(buildFormattedStageALetter(stageAParams, selectedEntry?.sme, selectedEntry));
+    const idx = STAGE_A_FIT_TIERS.findIndex((t) => t.tier === est.tier.tier);
+    if (!est.fits) {
+      setStageAFitTier(STAGE_A_FIT_TIERS.length - 1);
+      setStageAFitOverflow(true);
+    } else if (idx >= 0 && idx !== stageAFitTier) {
+      setStageAFitTier(idx);
+    }
+  }, [activeStage, selectedEntry, stageAParams, stageAFitTier]);
+
   const initDefaultStageA = (entry: any, sme: any) => {
     const startDate = entry.attendanceFrom
       ? new Date(entry.attendanceFrom).toISOString().split('T')[0]
@@ -456,6 +504,7 @@ export default function DeputationClient({
       recipientLoc: combinedAddress,
       salutation: parsedSal.salutation,
       additionalSmes: '',
+      tradeOverride: entry?.trade || '',
       duration: '02 weeks',
       startDate,
       shootingLocation: 'NIMI, Chennai',
@@ -763,6 +812,10 @@ export default function DeputationClient({
       const filename = `${docTypeLabel}_${epicClean}_${smeClean}.pdf`;
 
       if (docTypeLabel === 'Approval_Letter') {
+        if (stageAFitOverflow) {
+          showToast(STAGE_A_OVERFLOW_MESSAGE, 'error');
+          return;
+        }
         const { downloadStageAPdf } = await import('@/lib/officialLetterheadPdf');
         await downloadStageAPdf(stageAParams, sme, selectedEntry, filename);
       } else if (docTypeLabel === 'Work_Completion') {
@@ -788,7 +841,12 @@ export default function DeputationClient({
       showToast(`✓ Downloaded ${filename} successfully!`, 'success');
     } catch (error) {
       console.error('Error generating PDF:', error);
-      showToast('Failed to generate PDF. Please try again.', 'error');
+      if (error instanceof StageAValidationError) {
+        setStageAFitOverflow(true);
+        showToast(error.message, 'error');
+      } else {
+        showToast('Failed to generate PDF. Please try again.', 'error');
+      }
     } finally {
       if (element) {
         element.style.boxShadow = prevShadow;
@@ -803,6 +861,10 @@ export default function DeputationClient({
     if (!selectedEntry) return;
 
     try {
+      if (docTypeLabel === 'Approval_Letter' && stageAFitOverflow) {
+        showToast(STAGE_A_OVERFLOW_MESSAGE, 'error');
+        return;
+      }
       showToast('Preparing Word document with embedded logo...', 'info');
       const epicClean = getEpicId(selectedEntry.epicSequence).replace(/\s+/g, '_');
       const smeClean = (selectedEntry.sme?.name || 'SME').replace(/[^a-zA-Z0-9]/g, '_');
@@ -810,7 +872,7 @@ export default function DeputationClient({
 
       let docHtml = '';
       if (docTypeLabel === 'Approval_Letter') {
-        docHtml = buildApprovalLetterWordHtml(stageAParams, sme, selectedEntry);
+        docHtml = buildApprovalLetterWordHtml(stageAParams, sme, selectedEntry, stageAFitTier);
         const letterheadImages = await getOfficialLetterheadImagesBase64();
         exportMhtmlWordDocument(docHtml, filename, undefined, letterheadImages);
       } else if (docTypeLabel === 'Work_Completion') {
@@ -830,11 +892,20 @@ export default function DeputationClient({
       showToast(`✓ Downloaded ${filename} successfully!`, 'success');
     } catch (e: any) {
       console.error('Error generating DOCX:', e);
-      showToast('Failed to export DOCX version', 'error');
+      if (e instanceof StageAValidationError) {
+        setStageAFitOverflow(true);
+        showToast(e.message, 'error');
+      } else {
+        showToast('Failed to export DOCX version', 'error');
+      }
     }
   };
 
   const handlePrintPreview = () => {
+    if (activeStage === 'STAGE_A' && stageAFitOverflow) {
+      showToast(STAGE_A_OVERFLOW_MESSAGE, 'error');
+      return;
+    }
     if (typeof window !== 'undefined' && typeof window.print === 'function') {
       window.print();
     }
@@ -1222,6 +1293,18 @@ export default function DeputationClient({
               />
             </div>
             <div className={styles.fieldGroup}>
+              <label htmlFor="stageA-trade-override">Trade Name</label>
+              <input
+                id="stageA-trade-override"
+                type="text"
+                className={styles.inputField}
+                disabled={!isEditingA && hasSavedDocA}
+                placeholder="Enter Trade Name"
+                value={stageAParams.tradeOverride ?? selectedEntry.trade ?? ''}
+                onChange={e => setStageAParams({ ...stageAParams, tradeOverride: e.target.value })}
+              />
+            </div>
+            <div className={styles.fieldGroup}>
               <label>Additional SMEs (Optional, one per line)</label>
               <textarea
                 className={styles.textareaField}
@@ -1356,15 +1439,39 @@ export default function DeputationClient({
               </div>
             </div>
 
+            {/* Stage A Single-Page Validation Notice */}
+            {stageAFitOverflow && (
+              <div
+                role="alert"
+                style={{
+                  marginBottom: '10px',
+                  padding: '10px 14px',
+                  borderRadius: '6px',
+                  border: '1px solid #ef4444',
+                  background: '#fef2f2',
+                  color: '#991b1b',
+                  fontSize: '12.5px',
+                  fontWeight: 600,
+                }}
+              >
+                ⚠️ {STAGE_A_OVERFLOW_MESSAGE}
+              </div>
+            )}
+
             {/* A4 Printable Page Container */}
             <div className={`${styles.officialDocPage} ${styles.stageADocPage}`} ref={approvalPrintRef}>
               <OfficialHeader />
 
               {(() => {
                 const letter = buildFormattedStageALetter(stageAParams, sme, selectedEntry);
-                const letterFontSize = '12.5px';
-                const letterLineHeight = '1.42';
-                const paraSpacing = '12px';
+                const fitTier = STAGE_A_FIT_TIERS[Math.min(Math.max(0, stageAFitTier), STAGE_A_FIT_TIERS.length - 1)];
+                const refFontSize = `${fitTier.cssRefFontPx}px`;
+                const letterFontSize = `${fitTier.cssFontPx}px`;
+                const letterLineHeight = String(fitTier.lineHeightCss);
+                const paraSpacing = `${fitTier.cssParaMarginPx}px`;
+                const headSpacing = `${fitTier.cssHeaderGapPx}px`;
+                const listIndent = `${fitTier.cssListIndentPx}px`;
+                const sigGap = `${fitTier.cssSignatureGapPx}px`;
 
                 const renderSegments = (segs: typeof letter.proposalSegments) =>
                   segs.map((seg, i) =>
@@ -1372,23 +1479,23 @@ export default function DeputationClient({
                   );
 
                 return (
-                  <div style={{ display: 'flex', flexDirection: 'column', flex: 1, minHeight: 0, color: '#000000' }}>
+                  <div style={{ display: 'flex', flexDirection: 'column', flex: 1, minHeight: 0, color: '#000000', marginTop: '-5px' }}>
                     <div>
                       {/* Reference No & Date */}
-                      <div style={{ display: 'flex', justifyContent: 'space-between', marginBottom: '20px', fontWeight: 'bold', fontSize: '13.3px' }}>
+                      <div style={{ display: 'flex', justifyContent: 'space-between', marginBottom: headSpacing, fontWeight: 'bold', fontSize: refFontSize }}>
                         <div>{letter.referenceNumber}</div>
                         <div>{letter.letterDateText}</div>
                       </div>
 
                       {/* Recipient Block */}
-                      <div style={{ marginBottom: '22px', fontSize: '13.3px', fontWeight: 'bold', lineHeight: 1.38 }}>
+                      <div style={{ marginBottom: headSpacing, fontSize: refFontSize, fontWeight: 'bold', lineHeight: Math.min(1.38, fitTier.lineHeightCss) }}>
                         {letter.recipientLines.map((line, idx) => (
                           <div key={idx}>{line}</div>
                         ))}
                       </div>
 
                       {/* Subject */}
-                      <div style={{ marginBottom: '18px', fontSize: '13.3px', lineHeight: 1.4, textAlign: 'left' }}>
+                      <div style={{ marginBottom: headSpacing, fontSize: refFontSize, lineHeight: Math.min(1.38, fitTier.lineHeightCss), textAlign: 'left' }}>
                         <strong>{letter.subjectPrefix}</strong> {letter.subjectRest}
                       </div>
 
@@ -1403,7 +1510,7 @@ export default function DeputationClient({
                       </p>
 
                       {/* Numbered SME List */}
-                      <div style={{ margin: `0 0 ${paraSpacing} 48px`, fontSize: letterFontSize, lineHeight: 1.45, fontWeight: 'bold' }}>
+                      <div style={{ margin: `0 0 ${paraSpacing} ${listIndent}`, fontSize: letterFontSize, lineHeight: letterLineHeight, fontWeight: 'bold' }}>
                         {letter.smeList.map((name, idx) => (
                           <div key={idx}>{idx + 1}.&nbsp;&nbsp;{name}</div>
                         ))}
@@ -1420,27 +1527,27 @@ export default function DeputationClient({
                       </p>
 
                       {/* Paragraph 5 */}
-                      <p style={{ textAlign: 'justify', margin: '0 0 8px 0', fontSize: letterFontSize, lineHeight: letterLineHeight }}>
+                      <p style={{ textAlign: 'justify', margin: `0 0 ${Math.max(4, fitTier.cssParaMarginPx - 2)}px 0`, fontSize: letterFontSize, lineHeight: letterLineHeight }}>
                         {renderSegments(letter.remunerationSegments)}
                       </p>
 
                       {/* Authorised Agencies List */}
-                      <div style={{ margin: `0 0 ${paraSpacing} 48px`, fontSize: letterFontSize, lineHeight: 1.42 }}>
+                      <div style={{ margin: `0 0 ${paraSpacing} ${listIndent}`, fontSize: letterFontSize, lineHeight: letterLineHeight }}>
                         {letter.agencies.map((agency, idx) => (
                           <div key={idx}>{idx + 1}.&nbsp;&nbsp;{agency}</div>
                         ))}
                       </div>
 
                       {/* Closing Paragraph */}
-                      <p style={{ textAlign: 'justify', margin: '0 0 18px 0', fontSize: letterFontSize, lineHeight: letterLineHeight }}>
+                      <p style={{ textAlign: 'justify', margin: `0 0 ${Math.max(6, fitTier.cssHeaderGapPx - 2)}px 0`, fontSize: letterFontSize, lineHeight: letterLineHeight }}>
                         {letter.closingParagraph}
                       </p>
                     </div>
 
-                    {/* Right-Aligned Closing & Designation */}
-                    <div style={{ textAlign: 'right', marginTop: '10px', marginBottom: '6px', fontSize: letterFontSize, fontWeight: 'bold', breakInside: 'avoid' }}>
+                    {/* Right-Aligned Closing, ~18-20mm Handwritten Signature Space, & Signatory */}
+                    <div style={{ textAlign: 'right', marginTop: '4px', marginBottom: '4px', fontSize: letterFontSize, fontWeight: 'bold', breakInside: 'avoid' }}>
                       <div>{letter.regardsText}</div>
-                      <div style={{ height: '38px' }} />
+                      <div style={{ height: sigGap }} />
                       <div>{letter.signatoryText}</div>
                     </div>
                   </div>
