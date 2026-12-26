@@ -1,35 +1,65 @@
+import { buildFormattedStageALetter, TextSegment } from '@/lib/stageALetterFormatter';
+
 /**
  * MHTML Document Export Utility for Microsoft Word (.doc)
  * Generates Word-compatible documents with embedded MIME base64 images (NIMI logo),
  * table-based column layouts (matching flexbox previews), and A4 1-page formatting.
  */
 
-export async function getLogoBase64(): Promise<string> {
+export interface MhtmlEmbeddedImage {
+  contentLocation: string;
+  base64: string;
+  contentType?: string;
+}
+
+async function fetchBase64Asset(url: string): Promise<string> {
   try {
-    const res = await fetch('/nimi-logo.png');
+    const res = await fetch(url);
     if (!res.ok) return '';
     const blob = await res.blob();
-    return new Promise((resolve) => {
+    return await new Promise((resolve) => {
       const reader = new FileReader();
       reader.onloadend = () => {
         const result = reader.result as string;
-        // strip data:image/png;base64, prefix
-        const pureBase64 = result.replace(/^data:image\/[^;]+;base64,/, '');
-        resolve(pureBase64);
+        resolve(result.replace(/^data:image\/[^;]+;base64,/, ''));
       };
       reader.onerror = () => resolve('');
       reader.readAsDataURL(blob);
     });
-  } catch (e) {
-    console.warn('Failed to load logo for Word document', e);
+  } catch {
     return '';
   }
+}
+
+export async function getLogoBase64(): Promise<string> {
+  return fetchBase64Asset('/nimi-logo.png');
+}
+
+export async function getOfficialLetterheadImagesBase64(): Promise<MhtmlEmbeddedImage[]> {
+  const specs = [
+    { url: '/letterhead/nimi-logo.png', loc: 'letterhead-nimi.png' },
+    { url: '/letterhead/gov-emblem.png', loc: 'letterhead-emblem.png' },
+    { url: '/letterhead/skill-india-logo.png', loc: 'letterhead-skill-india.png' },
+    { url: '/letterhead/iti-logo.png', loc: 'letterhead-iti.png' },
+    { url: '/letterhead/dgt-logo.png', loc: 'letterhead-dgt.png' },
+    { url: '/letterhead/header-text-bilingual.png', loc: 'letterhead-header-strip.png' },
+    { url: '/letterhead/footer-text-bilingual.png', loc: 'letterhead-footer-strip.png' },
+  ];
+  const encoded = await Promise.all(specs.map((s) => fetchBase64Asset(s.url)));
+  return specs
+    .map((s, idx) => ({
+      contentLocation: s.loc,
+      base64: encoded[idx],
+      contentType: 'image/png',
+    }))
+    .filter((img) => Boolean(img.base64));
 }
 
 export function exportMhtmlWordDocument(
   htmlBody: string,
   filename: string,
-  logoBase64?: string
+  logoBase64?: string,
+  additionalImages?: MhtmlEmbeddedImage[]
 ) {
   const boundary = '----=_Part_PM_EVIDYA_NIMI';
   const cleanFilename = filename.endsWith('.doc') ? filename : `${filename}.doc`;
@@ -59,9 +89,9 @@ export function exportMhtmlWordDocument(
     '<style>',
     '  @page WordSection1 {',
     '    size: 210mm 297mm;',
-    '    margin: 12mm 15mm 12mm 15mm;',
-    '    mso-header-margin: 8mm;',
-    '    mso-footer-margin: 8mm;',
+    '    margin: 5.5mm 14mm 4.5mm 14mm;',
+    '    mso-header-margin: 4mm;',
+    '    mso-footer-margin: 4mm;',
     '    mso-paper-source: 0;',
     '  }',
     '  div.WordSection1 {',
@@ -132,6 +162,21 @@ export function exportMhtmlWordDocument(
     );
   }
 
+  if (additionalImages && additionalImages.length > 0) {
+    for (const img of additionalImages) {
+      if (!img.base64) continue;
+      mhtml.push(
+        `--${boundary}`,
+        `Content-Type: ${img.contentType || 'image/png'}`,
+        'Content-Transfer-Encoding: base64',
+        `Content-Location: ${img.contentLocation}`,
+        '',
+        img.base64,
+        ''
+      );
+    }
+  }
+
   mhtml.push(`--${boundary}--`);
 
   const fullMhtmlText = mhtml.join('\r\n');
@@ -182,72 +227,139 @@ export function buildWordOfficialFooter(): string {
 }
 
 /**
- * Builds Word HTML for Stage A: Approval Letter
+ * Scoped exclusively to Stage A (Approval Letter) & Stage B (Work Completion Certificate):
+ * Revised Government of India NIMI official letterhead & bilingual footer matching reference PDF.
+ * Embeds portable high-resolution bilingual Hindi/English letterhead strips alongside all 5 logos
+ * so Word rendering is identical across systems regardless of installed Devanagari fonts, while the
+ * document body remains 100% editable Word HTML text.
+ */
+export function buildOfficialLetterheadWordHeader(): string {
+  return `
+    <table style="width: 100%; border-collapse: collapse; border: none; border-bottom: 1.5pt solid #28277E; margin-bottom: 6pt; padding-bottom: 3pt;">
+      <tr>
+        <td style="width: 24%; text-align: left; vertical-align: bottom; border: none; padding: 0 2pt 1pt 0;">
+          <img src="letterhead-nimi.png" width="114" height="43" style="width: 114px; height: 43px;" alt="NIMI Logo" />
+        </td>
+        <td style="width: 52%; text-align: center; vertical-align: top; border: none; padding: 0;">
+          <img src="letterhead-emblem.png" width="44" height="54" style="width: 44px; height: 54px;" alt="Government of India National Emblem" />
+        </td>
+        <td style="width: 24%; text-align: right; vertical-align: middle; border: none; padding: 0 0 1pt 2pt;">
+          <img src="letterhead-skill-india.png" width="88" height="70" style="width: 88px; height: 70px;" alt="Skill India Logo" />
+        </td>
+      </tr>
+      <tr>
+        <td colspan="3" style="text-align: center; vertical-align: top; border: none; padding: 1pt 0 3pt 0;">
+          <img src="letterhead-header-strip.png" width="636" height="105" style="width: 636px; height: 105px;" alt="राष्ट्रीय अनुदेशात्मक माध्यम संस्थान / NATIONAL INSTRUCTIONAL MEDIA INSTITUTE / एक स्वायत्त संस्थान (An Autonomous Institution) / कौशल विकास एवं उद्यमिता मंत्रालय / Ministry of Skill Development and Entrepreneurship / भारत सरकार / Government of India" />
+        </td>
+      </tr>
+    </table>
+  `;
+}
+
+export function buildOfficialLetterheadWordFooter(): string {
+  return `
+    <table style="width: 100%; border-collapse: collapse; border: none; border-top: 1.5pt solid #28277E; margin-top: 5pt; padding-top: 3pt;">
+      <tr>
+        <td style="width: 16%; text-align: left; vertical-align: middle; border: none; padding: 3pt 2pt 0 0;">
+          <img src="letterhead-iti.png" width="88" height="46" style="width: 88px; height: 46px;" alt="Industrial Training Institute Logo" />
+        </td>
+        <td style="width: 68%; text-align: center; vertical-align: middle; border: none; padding: 3pt 4pt 0 4pt;">
+          <img src="letterhead-footer-strip.png" width="440" height="57" style="width: 440px; height: 57px;" alt="सीटीआई कैंपस, गिंडी, चेन्नई - 600 032 / Post Box No. 3142, CTI Campus, Guindy, Chennai - 600 032 / कार्यालय/Office : 044 - 2250 0657, 044 - 2250 0248 / निदेशक/Director : 044 - 2250 0256. ई-मेल/E-mail : chennai-nimi@nic.in" />
+        </td>
+        <td style="width: 16%; text-align: right; vertical-align: middle; border: none; padding: 3pt 0 0 2pt;">
+          <img src="letterhead-dgt.png" width="86" height="64" style="width: 86px; height: 64px;" alt="Directorate General of Training Logo" />
+        </td>
+      </tr>
+    </table>
+    <div style="font-size: 1pt; line-height: 1pt; margin: 0; padding: 0;">&nbsp;</div>
+  `;
+}
+
+function escapeHtml(input: string): string {
+  return input
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;');
+}
+
+function renderSegmentsHtml(segments: TextSegment[]): string {
+  return segments
+    .map((seg) => {
+      const escaped = escapeHtml(seg.text);
+      return seg.bold ? `<strong>${escaped}</strong>` : escaped;
+    })
+    .join('');
+}
+
+/**
+ * Builds Word HTML for Stage A: Approval Letter (Revised Official Reference Layout)
  */
 export function buildApprovalLetterWordHtml(params: any, sme: any, entry: any): string {
-  const formatDateDot = (dateStr: string) => {
-    if (!dateStr) return '';
-    const d = new Date(dateStr);
-    if (isNaN(d.getTime())) return dateStr;
-    return `${d.getDate().toString().padStart(2, '0')}.${(d.getMonth() + 1).toString().padStart(2, '0')}.${d.getFullYear()}`;
-  };
-
-  const extensionSnippet = params.isExtension
-    ? ` due to ${params.reasonForExtension || 'administrative reasons'} the deputation period was requested to be extended till ${params.extensionDate || 'the completion date'} based on the confirmation of the SME.`
-    : '.';
+  const model = buildFormattedStageALetter(params || {}, sme, entry);
 
   return `
-    ${buildWordOfficialHeader()}
+    ${buildOfficialLetterheadWordHeader()}
 
-    <table style="width: 100%; border: none; margin-bottom: 10pt; font-family: 'Times New Roman', serif; font-size: 9.5pt; font-weight: bold;">
+    <table style="width: 100%; border: none; margin-bottom: 7pt; font-family: Arial, sans-serif; font-size: 10pt; font-weight: bold; color: #000000;">
       <tr>
-        <td align="left" style="border: none;">${params.refNoPrefix || 'NIMI/MS/T-11022/MM/'}${params.year || '2026'}</td>
-        <td align="right" style="border: none;">Date: ${formatDateDot(params.letterDate)}</td>
+        <td align="left" style="border: none;">${escapeHtml(model.referenceNumber)}</td>
+        <td align="right" style="border: none;">${escapeHtml(model.letterDateText)}</td>
       </tr>
     </table>
 
-    <p style="margin-bottom: 8pt; line-height: 1.35; font-size: 9.5pt;">
-      To,<br>
-      ${params.recipientDesignation || 'The Principal'},<br>
-      ${params.recipientInst || sme?.institute || 'Institution'},<br>
-      ${params.recipientLoc || sme?.location || 'Location'}
+    <div style="margin-bottom: 7pt; line-height: 1.32; font-family: Arial, sans-serif; font-size: 10pt; font-weight: bold; color: #000000;">
+      ${model.recipientLines.map((line) => `<div>${escapeHtml(line)}</div>`).join('')}
+    </div>
+
+    <p style="margin-bottom: 7pt; line-height: 1.32; font-family: Arial, sans-serif; font-size: 10pt; text-align: left; color: #000000;">
+      <strong>${escapeHtml(model.subjectPrefix)}</strong> ${escapeHtml(model.subjectRest)}
     </p>
 
-    <p style="margin-bottom: 8pt; line-height: 1.35; font-size: 9.5pt;">
-      <strong>Sub: Invitation &mdash; as Subject Matter Expert (SME) to take Classroom shooting for the PM e-Vidya channel for the trade &ldquo;${entry?.trade || 'General'}&rdquo; &mdash; Reg.</strong>
+    <p style="margin-bottom: 6pt; line-height: 1.32; font-family: Arial, sans-serif; font-size: 9.5pt; text-align: justify; color: #000000;">
+      ${escapeHtml(model.introParagraph)}
     </p>
 
-    <p style="text-indent: 20pt; margin-bottom: 6pt; line-height: 1.3; font-size: 9pt;">
-      The National Instructional Media Institute (NIMI), functioning under the Ministry of Skill Development &amp; Entrepreneurship, Government of India, is the nodal agency engaged in the development of e-Learning content for various trades offered through Industrial Training Institutes (ITIs) and other skill development programmes.
+    <p style="margin-bottom: 6pt; line-height: 1.32; font-family: Arial, sans-serif; font-size: 9.5pt; text-align: justify; color: #000000;">
+      ${renderSegmentsHtml(model.proposalSegments)}
     </p>
 
-    <p style="text-indent: 20pt; margin-bottom: 6pt; line-height: 1.3; font-size: 9pt;">
-      In this connection, approval is hereby accorded for the Visit of <strong>${sme?.name || 'Subject Matter Expert'}, ${sme?.designation || 'Designation'}, ${sme?.institute || 'Institute'}, ${sme?.location || 'Location'}</strong> to participate as a <strong>Subject Matter Expert (SME)</strong> for the <strong>PM e-Vidya Classroom Teaching Shoot</strong> for the trade <strong>&ldquo;${entry?.trade || 'General'}&rdquo;</strong> for ${params.duration || 'the duration'} from <strong>${formatDateDot(params.startDate)}</strong>${extensionSnippet}
+    <div style="margin: 4pt 0 6pt 32pt; line-height: 1.32; font-family: Arial, sans-serif; font-size: 9.5pt; font-weight: bold; color: #000000;">
+      ${model.smeList.map((name, idx) => `<div>${idx + 1}.&nbsp;&nbsp;${escapeHtml(name)}</div>`).join('')}
+    </div>
+
+    <p style="margin-bottom: 6pt; line-height: 1.32; font-family: Arial, sans-serif; font-size: 9.5pt; text-align: justify; color: #000000;">
+      ${renderSegmentsHtml(model.scheduleSegments)}
     </p>
 
-    <p style="text-indent: 20pt; margin-bottom: 6pt; line-height: 1.3; font-size: 9pt;">
-      The Subject Matter Expert shall extend academic and technical support for the classroom teaching session, including content delivery, validation of instructional materials, and other activities required for the successful production of the <strong>PM e-Vidya programme</strong>. He/She is requested to coordinate closely with the concerned PM e-Vidya and NIMI officials regarding the content, presentation methodology, reporting schedule, and other technical requirements for the classroom teaching shoot.
+    <p style="margin-bottom: 6pt; line-height: 1.32; font-family: Arial, sans-serif; font-size: 9.5pt; text-align: justify; color: #000000;">
+      ${renderSegmentsHtml(model.supportSegments)}
     </p>
 
-    <p style="text-indent: 20pt; margin-bottom: 6pt; line-height: 1.3; font-size: 9pt;">
-      The <strong>remuneration / honorarium</strong> for the assignment, along with reimbursement of <strong>Travelling Allowance (TA)</strong>, shall be paid by NIMI as per the prevailing NCERT norms based on the SME designation and eligibility, subject to submission of original travel tickets, boarding passes, and other supporting documents, wherever applicable <strong>(Balmer Lawrie &amp; Company Limited, Ashok Travels &amp; Tours, Indian Railway Catering and Tourism Corporation Ltd - IRCTC)</strong>.
+    <p style="margin-bottom: 5pt; line-height: 1.32; font-family: Arial, sans-serif; font-size: 9.5pt; text-align: justify; color: #000000;">
+      ${renderSegmentsHtml(model.remunerationSegments)}
     </p>
 
-    <p style="text-indent: 20pt; margin-bottom: 10pt; line-height: 1.3; font-size: 9pt;">
-      Your kind cooperation and valuable support towards the development of quality e-content for the Skill Development ecosystem will be highly solicited.
+    <div style="margin: 3pt 0 6pt 32pt; line-height: 1.32; font-family: Arial, sans-serif; font-size: 9.5pt; color: #000000;">
+      ${model.agencies.map((agency, idx) => `<div>${idx + 1}.&nbsp;&nbsp;${escapeHtml(agency)}</div>`).join('')}
+    </div>
+
+    <p style="margin-bottom: 7pt; line-height: 1.32; font-family: Arial, sans-serif; font-size: 9.5pt; text-align: justify; color: #000000;">
+      ${escapeHtml(model.closingParagraph)}
     </p>
 
-    <table style="width: 100%; border: none; margin-top: 10pt; margin-bottom: 6pt;">
+    <table style="width: 100%; border: none; margin-top: 5pt; margin-bottom: 2pt; font-family: Arial, sans-serif; color: #000000;">
       <tr>
-        <td style="width: 50%; border: none;"></td>
-        <td style="width: 50%; text-align: right; border: none; font-size: 9.5pt; line-height: 1.35;">
-          Regards,<br><br><br>
-          <strong>${params.signatory || 'Joint Director / HOO'}</strong>
+        <td style="width: 55%; border: none;"></td>
+        <td style="width: 45%; text-align: right; border: none; font-size: 9.5pt; font-weight: bold; line-height: 1.3;">
+          <div>${escapeHtml(model.regardsText)}</div>
+          <div style="height: 20pt;">&nbsp;</div>
+          <div>${escapeHtml(model.signatoryText)}</div>
         </td>
       </tr>
     </table>
 
-    ${buildWordOfficialFooter()}
+    ${buildOfficialLetterheadWordFooter()}
   `;
 }
 
@@ -318,7 +430,7 @@ export function buildWorkCompletionWordHtml(params: any, sme: any, entry: any): 
   }
 
   return `
-    ${buildWordOfficialHeader()}
+    ${buildOfficialLetterheadWordHeader()}
 
     <h2 style="text-align: center; text-decoration: underline; font-size: 12pt; margin: 8pt 0 6pt 0; text-transform: uppercase; letter-spacing: 0.5pt;">
       Work Completion Certificate
@@ -391,7 +503,7 @@ export function buildWorkCompletionWordHtml(params: any, sme: any, entry: any): 
       </tr>
     </table>
 
-    ${buildWordOfficialFooter()}
+    ${buildOfficialLetterheadWordFooter()}
   `;
 }
 

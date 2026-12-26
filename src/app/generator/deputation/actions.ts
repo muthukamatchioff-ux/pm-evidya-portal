@@ -8,12 +8,16 @@ import { revalidatePath } from 'next/cache';
 export interface StageAParameters {
   refNoPrefix: string;
   year: string;
+  refNoSuffix?: string;
   letterDate: string;
   recipientDesignation: string;
   recipientInst: string;
   recipientLoc: string;
+  salutation?: string;
+  additionalSmes?: string;
   duration: string;
   startDate: string;
+  shootingLocation?: string;
   isExtension: boolean;
   reasonForExtension: string;
   extensionDate: string;
