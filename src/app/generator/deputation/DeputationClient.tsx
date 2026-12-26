@@ -13,11 +13,14 @@ import {
 } from './actions';
 import {
   getLogoBase64,
+  getOfficialLetterheadImagesBase64,
   exportMhtmlWordDocument,
   buildApprovalLetterWordHtml,
   buildWorkCompletionWordHtml,
   buildRemunerationWordHtml
 } from '@/lib/mhtmlDocxExport';
+import { OfficialHeader, OfficialFooter } from '@/components/OfficialLetterhead';
+import { buildFormattedStageALetter, splitSalutationAndName } from '@/lib/stageALetterFormatter';
 
 interface DeputationClientProps {
   initialWorkEntries: any[];
@@ -94,7 +97,7 @@ const persistSavedParams = (stage: string, entryId: string, epicSeq: number | nu
     for (const k of keys) {
       localStorage.setItem(k, str);
     }
-  } catch {}
+  } catch { }
 };
 
 function extractSavedParams(
@@ -131,7 +134,7 @@ function extractSavedParams(
           docId: cand.id
         };
       }
-    } catch {}
+    } catch { }
   }
 
   return null;
@@ -234,16 +237,20 @@ export default function DeputationClient({
   const [stageAParams, setStageAParams] = useState<StageAParameters>({
     refNoPrefix: 'NIMI/MS/T-11022/MM/',
     year: new Date().getFullYear().toString(),
+    refNoSuffix: '',
     letterDate: new Date().toISOString().split('T')[0],
     recipientDesignation: 'The Principal',
     recipientInst: '',
     recipientLoc: '',
-    duration: '1 Week',
+    salutation: 'Shri.',
+    additionalSmes: '',
+    duration: '02 weeks',
     startDate: new Date().toISOString().split('T')[0],
+    shootingLocation: 'NIMI, Chennai',
     isExtension: false,
     reasonForExtension: 'the official shoot schedule',
     extensionDate: '',
-    signatory: 'Joint Director / HOO'
+    signatory: 'Joint Director'
   });
   const [isEditingA, setIsEditingA] = useState(false);
   const [isSavingA, setIsSavingA] = useState(false);
@@ -317,13 +324,28 @@ export default function DeputationClient({
     const cachedA = getSavedParams('STAGE_A', selectedEntry.id, seq);
 
     if (dbRecordA) {
-      setStageAParams(dbRecordA.params);
+      const parsedSal = splitSalutationAndName(sme.name, 'Shri.');
+      const normalizedA: StageAParameters = {
+        ...dbRecordA.params,
+        refNoSuffix: dbRecordA.params.refNoSuffix ?? '',
+        salutation: dbRecordA.params.salutation ?? parsedSal.salutation,
+        additionalSmes: dbRecordA.params.additionalSmes ?? '',
+        shootingLocation: dbRecordA.params.shootingLocation || 'NIMI, Chennai',
+      };
+      setStageAParams(normalizedA);
       setHasSavedDocA(true);
       setIsEditingA(false);
       setDocALastSavedAt(dbRecordA.updatedAt || new Date().toISOString());
-      persistSavedParams('STAGE_A', selectedEntry.id, seq, dbRecordA.params);
+      persistSavedParams('STAGE_A', selectedEntry.id, seq, normalizedA);
     } else if (cachedA) {
-      setStageAParams(cachedA);
+      const parsedSal = splitSalutationAndName(sme.name, 'Shri.');
+      setStageAParams({
+        ...cachedA,
+        refNoSuffix: cachedA.refNoSuffix ?? '',
+        salutation: cachedA.salutation ?? parsedSal.salutation,
+        additionalSmes: cachedA.additionalSmes ?? '',
+        shootingLocation: cachedA.shootingLocation || 'NIMI, Chennai',
+      });
       setHasSavedDocA(true);
       setIsEditingA(false);
       setDocALastSavedAt(new Date().toISOString());
@@ -418,20 +440,29 @@ export default function DeputationClient({
     const startDate = entry.attendanceFrom
       ? new Date(entry.attendanceFrom).toISOString().split('T')[0]
       : new Date().toISOString().split('T')[0];
+    const parsedSal = splitSalutationAndName(sme?.name, 'Shri.');
+    const combinedAddress =
+      sme?.address && sme?.location && !sme.address.toLowerCase().includes(sme.location.toLowerCase())
+        ? `${sme.address}, ${sme.location}`
+        : (sme?.address || sme?.location || '');
 
     setStageAParams({
       refNoPrefix: 'NIMI/MS/T-11022/MM/',
       year: new Date().getFullYear().toString(),
+      refNoSuffix: '',
       letterDate: new Date().toISOString().split('T')[0],
       recipientDesignation: 'The Principal',
-      recipientInst: sme.institute || '',
-      recipientLoc: sme.location || '',
-      duration: '1 Week',
+      recipientInst: sme?.institute || '',
+      recipientLoc: combinedAddress,
+      salutation: parsedSal.salutation,
+      additionalSmes: '',
+      duration: '02 weeks',
       startDate,
+      shootingLocation: 'NIMI, Chennai',
       isExtension: false,
       reasonForExtension: 'the official shoot schedule',
       extensionDate: '',
-      signatory: 'Joint Director / HOO'
+      signatory: 'Joint Director'
     });
     setHasSavedDocA(false);
     setIsEditingA(false);
@@ -713,51 +744,66 @@ export default function DeputationClient({
     }
   };
 
-  // Export PDF Handler - Strictly 1-page A4 Portrait
+  // Export PDF Handler - Stage A & Stage B use selectable-text PDF engine with extracted letterhead assets
   const generatePDF = async (ref: React.RefObject<HTMLDivElement | null>, docTypeLabel: string) => {
     if (!selectedEntry) return;
     const element = ref.current;
-    if (!element) return;
+    if (!element && docTypeLabel === 'Remuneration_Note') return;
 
     setIsGenerating(true);
-    const prevShadow = element.style.boxShadow;
-    const prevBorder = element.style.border;
-    element.style.boxShadow = 'none';
-    element.style.border = 'none';
+    const prevShadow = element?.style.boxShadow ?? '';
+    const prevBorder = element?.style.border ?? '';
+    if (element) {
+      element.style.boxShadow = 'none';
+      element.style.border = 'none';
+    }
     try {
-      const html2pdf = (await import('html2pdf.js')).default;
       const epicClean = getEpicId(selectedEntry.epicSequence).replace(/\s+/g, '_');
       const smeClean = (selectedEntry.sme?.name || 'SME').replace(/[^a-zA-Z0-9]/g, '_');
       const filename = `${docTypeLabel}_${epicClean}_${smeClean}.pdf`;
 
-      const opt: any = {
-        margin: 0,
-        filename,
-        image: { type: 'jpeg', quality: 1.0 },
-        html2canvas: { scale: 3.5, useCORS: true, letterRendering: true, scrollY: 0 },
-        jsPDF: { unit: 'mm', format: 'a4', orientation: 'portrait' },
-        pagebreak: { mode: ['avoid-all', 'css', 'legacy'] }
-      };
-
-      await html2pdf().from(element).set(opt).save();
+      if (docTypeLabel === 'Approval_Letter') {
+        const { downloadStageAPdf } = await import('@/lib/officialLetterheadPdf');
+        await downloadStageAPdf(stageAParams, sme, selectedEntry, filename);
+      } else if (docTypeLabel === 'Work_Completion') {
+        const { downloadStageBPdf } = await import('@/lib/officialLetterheadPdf');
+        await downloadStageBPdf(
+          { ...stageBParams, ratePerDay: effectiveRatePerDay },
+          sme,
+          { ...selectedEntry, ratePerDay: effectiveRatePerDay },
+          filename
+        );
+      } else if (element) {
+        const html2pdf = (await import('html2pdf.js')).default;
+        const opt: any = {
+          margin: 0,
+          filename,
+          image: { type: 'jpeg', quality: 1.0 },
+          html2canvas: { scale: 3.5, useCORS: true, letterRendering: true, scrollY: 0 },
+          jsPDF: { unit: 'mm', format: 'a4', orientation: 'portrait' },
+          pagebreak: { mode: ['avoid-all', 'css', 'legacy'] }
+        };
+        await html2pdf().from(element).set(opt).save();
+      }
       showToast(`✓ Downloaded ${filename} successfully!`, 'success');
     } catch (error) {
       console.error('Error generating PDF:', error);
       showToast('Failed to generate PDF. Please try again.', 'error');
     } finally {
-      element.style.boxShadow = prevShadow;
-      element.style.border = prevBorder;
+      if (element) {
+        element.style.boxShadow = prevShadow;
+        element.style.border = prevBorder;
+      }
       setIsGenerating(false);
     }
   };
 
-  // Export DOCX Handler - Native Word MHTML with Embedded NIMI Logo & Preview-Faithful Structure
+  // Export DOCX Handler - Native Word MHTML with Embedded Logos & Preview-Faithful Structure
   const generateDOCX = async (ref: React.RefObject<HTMLDivElement | null>, docTypeLabel: string) => {
     if (!selectedEntry) return;
 
     try {
       showToast('Preparing Word document with embedded logo...', 'info');
-      const logoBase64 = await getLogoBase64();
       const epicClean = getEpicId(selectedEntry.epicSequence).replace(/\s+/g, '_');
       const smeClean = (selectedEntry.sme?.name || 'SME').replace(/[^a-zA-Z0-9]/g, '_');
       const filename = `${docTypeLabel}_${epicClean}_${smeClean}.doc`;
@@ -765,15 +811,22 @@ export default function DeputationClient({
       let docHtml = '';
       if (docTypeLabel === 'Approval_Letter') {
         docHtml = buildApprovalLetterWordHtml(stageAParams, sme, selectedEntry);
+        const letterheadImages = await getOfficialLetterheadImagesBase64();
+        exportMhtmlWordDocument(docHtml, filename, undefined, letterheadImages);
       } else if (docTypeLabel === 'Work_Completion') {
         docHtml = buildWorkCompletionWordHtml({ ...stageBParams, ratePerDay: effectiveRatePerDay }, sme, { ...selectedEntry, ratePerDay: effectiveRatePerDay });
+        const letterheadImages = await getOfficialLetterheadImagesBase64();
+        exportMhtmlWordDocument(docHtml, filename, undefined, letterheadImages);
       } else if (docTypeLabel === 'Remuneration_Note') {
+        const logoBase64 = await getLogoBase64();
         docHtml = buildRemunerationWordHtml(stageCParams, sme, selectedEntry);
+        exportMhtmlWordDocument(docHtml, filename, logoBase64);
       } else if (ref?.current) {
+        const logoBase64 = await getLogoBase64();
         docHtml = ref.current.innerHTML;
+        exportMhtmlWordDocument(docHtml, filename, logoBase64);
       }
 
-      exportMhtmlWordDocument(docHtml, filename, logoBase64);
       showToast(`✓ Downloaded ${filename} successfully!`, 'success');
     } catch (e: any) {
       console.error('Error generating DOCX:', e);
@@ -781,38 +834,11 @@ export default function DeputationClient({
     }
   };
 
-  const renderOfficialHeader = () => (
-    <div className={styles.officialHeader}>
-      <h1 style={{ fontSize: '19px', margin: 0, fontWeight: 'bold' }}>NATIONAL INSTRUCTIONAL MEDIA INSTITUTE</h1>
-      {/* eslint-disable-next-line @next/next/no-img-element */}
-      <img
-        src="/nimi-logo.png"
-        alt="NIMI Logo"
-        className={styles.logoImage}
-        width="120"
-        style={{ position: 'absolute', top: '14px', right: '0px', width: '120px', maxHeight: '52px', objectFit: 'contain' }}
-      />
-      <p style={{ fontWeight: 600, fontSize: '13px', margin: '2px 0 1px 0' }}>(AN AUTONOMOUS INSTITUTION)</p>
-      <p style={{ fontSize: '12px', margin: '1px 0' }}>Ministry of Skill Development &amp; Entrepreneurship</p>
-      <p style={{ fontSize: '12px', margin: '1px 0' }}>Government of India</p>
-      <p className={styles.subText} style={{ fontSize: '10.5px', margin: '2px 0 1px 0' }}>Post Box No.3142, CTI Campus, Guindy Industrial Estate, Guindy, Chennai - 600 032.</p>
-      <p className={styles.subText} style={{ fontWeight: 'bold', fontSize: '10.5px', margin: '1px 0' }}>
-        Office: 044-2250 0657, 044-2250 0248 | Director: 044-2250 0256 | E-mail: <span style={{ textDecoration: 'underline' }}>chennai-nimi@nic.in</span>
-      </p>
-    </div>
-  );
-
-  const renderOfficialFooter = () => (
-    <div className={styles.officialFooter}>
-      <p style={{ margin: 0 }}>पो. वा. संख्या 3142, सीटीआई कैम्पस, गिंडी इंडस्ट्रियल एस्टेट, गिंडी, चेन्नई-600032./Post Box No. 3142, CTI Campus,</p>
-      <p style={{ margin: 0 }}>
-        Guindy Industrial Estate, Guindy, Chennai – 600032. <strong style={{ color: '#000080' }}>कार्यालय/Office:</strong> 044-2250 0657, 044-22500248,
-      </p>
-      <p style={{ margin: 0 }}>
-        <strong style={{ color: '#000080' }}>निदेशक /Director-</strong> 044-2250 0256. <strong style={{ color: '#000080' }}>ई-मेल/E-mail :</strong> <span style={{ color: '#000080', textDecoration: 'underline' }}>chennai-nimi@nic.in</span>
-      </p>
-    </div>
-  );
+  const handlePrintPreview = () => {
+    if (typeof window !== 'undefined' && typeof window.print === 'function') {
+      window.print();
+    }
+  };
 
   if (!selectedEntry) {
     return (
@@ -1098,7 +1124,7 @@ export default function DeputationClient({
 
             {/* Letter Reference Details */}
             <div className={styles.formSectionTitle}>Letter & Reference Details</div>
-            <div style={{ display: 'grid', gridTemplateColumns: '1.2fr 0.8fr', gap: '10px' }}>
+            <div style={{ display: 'grid', gridTemplateColumns: '1.3fr 0.6fr 0.7fr', gap: '10px' }}>
               <div className={styles.fieldGroup}>
                 <label>Reference Prefix</label>
                 <input
@@ -1119,6 +1145,17 @@ export default function DeputationClient({
                   onChange={e => setStageAParams({ ...stageAParams, year: e.target.value })}
                 />
               </div>
+              <div className={styles.fieldGroup}>
+                <label>Ref. Suffix (Optional)</label>
+                <input
+                  type="text"
+                  className={styles.inputField}
+                  disabled={!isEditingA && hasSavedDocA}
+                  placeholder="Optional"
+                  value={stageAParams.refNoSuffix ?? ''}
+                  onChange={e => setStageAParams({ ...stageAParams, refNoSuffix: e.target.value })}
+                />
+              </div>
             </div>
 
             <div className={styles.fieldGroup}>
@@ -1133,16 +1170,36 @@ export default function DeputationClient({
             </div>
 
             {/* Recipient Details */}
-            <div className={styles.formSectionTitle}>Recipient Details</div>
-            <div className={styles.fieldGroup}>
-              <label>Recipient Designation</label>
-              <input
-                type="text"
-                className={styles.inputField}
-                disabled={!isEditingA && hasSavedDocA}
-                value={stageAParams.recipientDesignation}
-                onChange={e => setStageAParams({ ...stageAParams, recipientDesignation: e.target.value })}
-              />
+            <div className={styles.formSectionTitle}>Recipient &amp; SME Details</div>
+            <div style={{ display: 'grid', gridTemplateColumns: '1fr 0.8fr', gap: '10px' }}>
+              <div className={styles.fieldGroup}>
+                <label>Recipient Designation</label>
+                <input
+                  type="text"
+                  className={styles.inputField}
+                  disabled={!isEditingA && hasSavedDocA}
+                  value={stageAParams.recipientDesignation}
+                  onChange={e => setStageAParams({ ...stageAParams, recipientDesignation: e.target.value })}
+                />
+              </div>
+              <div className={styles.fieldGroup}>
+                <label>SME Salutation</label>
+                <select
+                  className={styles.inputField}
+                  disabled={!isEditingA && hasSavedDocA}
+                  value={stageAParams.salutation ?? 'Shri.'}
+                  onChange={e => setStageAParams({ ...stageAParams, salutation: e.target.value })}
+                >
+                  <option value="Shri.">Shri.</option>
+                  <option value="Smt.">Smt.</option>
+                  <option value="Dr.">Dr.</option>
+                  <option value="Mr.">Mr.</option>
+                  <option value="Mrs.">Mrs.</option>
+                  <option value="Ms.">Ms.</option>
+                  <option value="Prof.">Prof.</option>
+                  <option value="">None / Keep Existing</option>
+                </select>
+              </div>
             </div>
             <div className={styles.fieldGroup}>
               <label>Recipient Institution</label>
@@ -1162,6 +1219,17 @@ export default function DeputationClient({
                 disabled={!isEditingA && hasSavedDocA}
                 value={stageAParams.recipientLoc}
                 onChange={e => setStageAParams({ ...stageAParams, recipientLoc: e.target.value })}
+              />
+            </div>
+            <div className={styles.fieldGroup}>
+              <label>Additional SMEs (Optional, one per line)</label>
+              <textarea
+                className={styles.textareaField}
+                style={{ minHeight: '54px' }}
+                disabled={!isEditingA && hasSavedDocA}
+                placeholder="Leave blank for primary SME only"
+                value={stageAParams.additionalSmes ?? ''}
+                onChange={e => setStageAParams({ ...stageAParams, additionalSmes: e.target.value })}
               />
             </div>
 
@@ -1188,6 +1256,16 @@ export default function DeputationClient({
                   onChange={e => setStageAParams({ ...stageAParams, startDate: e.target.value })}
                 />
               </div>
+            </div>
+            <div className={styles.fieldGroup}>
+              <label>Shooting Location</label>
+              <input
+                type="text"
+                className={styles.inputField}
+                disabled={!isEditingA && hasSavedDocA}
+                value={stageAParams.shootingLocation ?? 'NIMI, Chennai'}
+                onChange={e => setStageAParams({ ...stageAParams, shootingLocation: e.target.value })}
+              />
             </div>
 
             <div className={styles.fieldGroup}>
@@ -1237,6 +1315,7 @@ export default function DeputationClient({
                 value={stageAParams.signatory}
                 onChange={e => setStageAParams({ ...stageAParams, signatory: e.target.value })}
               >
+                <option value="Joint Director">Joint Director</option>
                 <option value="Joint Director / HOO">Joint Director / HOO</option>
                 <option value="Executive Director">Executive Director</option>
               </select>
@@ -1250,6 +1329,14 @@ export default function DeputationClient({
                 <span>👁️</span> Approval Letter Preview &mdash; {currentEpicId}
               </div>
               <div className={styles.previewActions}>
+                <button
+                  type="button"
+                  className={styles.btnSecondary}
+                  onClick={handlePrintPreview}
+                  disabled={isGenerating}
+                >
+                  🖨️ Print
+                </button>
                 <button
                   type="button"
                   className={styles.btnPrimary}
@@ -1270,72 +1357,97 @@ export default function DeputationClient({
             </div>
 
             {/* A4 Printable Page Container */}
-            <div className={styles.officialDocPage} ref={approvalPrintRef}>
-              {renderOfficialHeader()}
+            <div className={`${styles.officialDocPage} ${styles.stageADocPage}`} ref={approvalPrintRef}>
+              <OfficialHeader />
 
               {(() => {
-                const isExtension = Boolean(stageAParams.isExtension);
-                const letterFontSize = isExtension ? '12px' : '12.5px';
-                const letterLineHeight = isExtension ? '1.4' : '1.48';
-                const paraSpacing = isExtension ? '7px' : '10px';
-                const metaSpacing = isExtension ? '10px' : '14px';
-                const sigSpacing = isExtension ? '24px' : '36px';
+                const letter = buildFormattedStageALetter(stageAParams, sme, selectedEntry);
+                const letterFontSize = '12.5px';
+                const letterLineHeight = '1.42';
+                const paraSpacing = '12px';
+
+                const renderSegments = (segs: typeof letter.proposalSegments) =>
+                  segs.map((seg, i) =>
+                    seg.bold ? <strong key={i}>{seg.text}</strong> : <React.Fragment key={i}>{seg.text}</React.Fragment>
+                  );
 
                 return (
-                  <div style={{ display: 'flex', flexDirection: 'column', flex: 1, minHeight: 0 }}>
+                  <div style={{ display: 'flex', flexDirection: 'column', flex: 1, minHeight: 0, color: '#000000' }}>
                     <div>
-                      <div style={{ display: 'flex', justifyContent: 'space-between', marginBottom: metaSpacing, fontWeight: 'bold', fontSize: letterFontSize }}>
-                        <div>{stageAParams.refNoPrefix}{stageAParams.year}</div>
-                        <div>Date: {formatDateDot(stageAParams.letterDate)}</div>
+                      {/* Reference No & Date */}
+                      <div style={{ display: 'flex', justifyContent: 'space-between', marginBottom: '20px', fontWeight: 'bold', fontSize: '13.3px' }}>
+                        <div>{letter.referenceNumber}</div>
+                        <div>{letter.letterDateText}</div>
                       </div>
 
-                      <div style={{ marginBottom: metaSpacing, fontSize: letterFontSize, lineHeight: letterLineHeight }}>
-                        To,<br />
-                        {stageAParams.recipientDesignation || 'The Principal'},<br />
-                        {stageAParams.recipientInst || sme.institute || 'Institution'},<br />
-                        {stageAParams.recipientLoc || sme.location || 'Location'}
+                      {/* Recipient Block */}
+                      <div style={{ marginBottom: '22px', fontSize: '13.3px', fontWeight: 'bold', lineHeight: 1.38 }}>
+                        {letter.recipientLines.map((line, idx) => (
+                          <div key={idx}>{line}</div>
+                        ))}
                       </div>
 
-                      <div style={{ marginBottom: metaSpacing, display: 'flex', gap: '8px', fontSize: letterFontSize }}>
-                        <strong style={{ whiteSpace: 'nowrap' }}>Sub:</strong>
-                        <div style={{ fontWeight: 'bold', textAlign: 'justify' }}>
-                          Invitation &mdash; as Subject Matter Expert (SME) to take Classroom shooting for the PM e-Vidya channel for the trade {selectedEntry.trade || 'General'} &mdash; Reg.
-                        </div>
+                      {/* Subject */}
+                      <div style={{ marginBottom: '18px', fontSize: '13.3px', lineHeight: 1.4, textAlign: 'left' }}>
+                        <strong>{letter.subjectPrefix}</strong> {letter.subjectRest}
                       </div>
 
-                      <div style={{ textAlign: 'justify', marginBottom: paraSpacing, fontSize: letterFontSize, lineHeight: letterLineHeight, textIndent: '24px' }}>
-                        The National Instructional Media Institute (NIMI), functioning under the Ministry of Skill Development &amp; Entrepreneurship, Government of India, is the nodal agency engaged in the development of e-Learning content for various trades offered through Industrial Training Institutes (ITIs) and other skill development programmes.
+                      {/* Paragraph 1 */}
+                      <p style={{ textAlign: 'justify', margin: `0 0 ${paraSpacing} 0`, fontSize: letterFontSize, lineHeight: letterLineHeight }}>
+                        {letter.introParagraph}
+                      </p>
+
+                      {/* Paragraph 2 */}
+                      <p style={{ textAlign: 'justify', margin: `0 0 ${paraSpacing} 0`, fontSize: letterFontSize, lineHeight: letterLineHeight }}>
+                        {renderSegments(letter.proposalSegments)}
+                      </p>
+
+                      {/* Numbered SME List */}
+                      <div style={{ margin: `0 0 ${paraSpacing} 48px`, fontSize: letterFontSize, lineHeight: 1.45, fontWeight: 'bold' }}>
+                        {letter.smeList.map((name, idx) => (
+                          <div key={idx}>{idx + 1}.&nbsp;&nbsp;{name}</div>
+                        ))}
                       </div>
 
-                      <div style={{ textAlign: 'justify', marginBottom: paraSpacing, fontSize: letterFontSize, lineHeight: letterLineHeight, textIndent: '24px' }}>
-                        In this connection, approval is hereby accorded for the Visit of <strong>{sme.name || 'Subject Matter Expert'}, {sme.designation || 'Designation'}, {sme.institute || 'Institute'}, {sme.location || 'Location'}</strong> to participate as a <strong>Subject Matter Expert (SME)</strong> for the <strong>PM e-Vidya Classroom Teaching Shoot</strong> for the trade <strong>&ldquo;{selectedEntry.trade || 'General'}&rdquo;</strong> for {stageAParams.duration} from <strong>{formatDateDot(stageAParams.startDate)}</strong>
-                        {stageAParams.isExtension && ` due to ${stageAParams.reasonForExtension} the deputation period was requested to be extended till ${stageAParams.extensionDate || 'the completion date'} based on the confirmation of the SME.`}
-                        {!stageAParams.isExtension && '.'}
+                      {/* Paragraph 3 */}
+                      <p style={{ textAlign: 'justify', margin: `0 0 ${paraSpacing} 0`, fontSize: letterFontSize, lineHeight: letterLineHeight }}>
+                        {renderSegments(letter.scheduleSegments)}
+                      </p>
+
+                      {/* Paragraph 4 */}
+                      <p style={{ textAlign: 'justify', margin: `0 0 ${paraSpacing} 0`, fontSize: letterFontSize, lineHeight: letterLineHeight }}>
+                        {renderSegments(letter.supportSegments)}
+                      </p>
+
+                      {/* Paragraph 5 */}
+                      <p style={{ textAlign: 'justify', margin: '0 0 8px 0', fontSize: letterFontSize, lineHeight: letterLineHeight }}>
+                        {renderSegments(letter.remunerationSegments)}
+                      </p>
+
+                      {/* Authorised Agencies List */}
+                      <div style={{ margin: `0 0 ${paraSpacing} 48px`, fontSize: letterFontSize, lineHeight: 1.42 }}>
+                        {letter.agencies.map((agency, idx) => (
+                          <div key={idx}>{idx + 1}.&nbsp;&nbsp;{agency}</div>
+                        ))}
                       </div>
 
-                      <div style={{ textAlign: 'justify', marginBottom: paraSpacing, fontSize: letterFontSize, lineHeight: letterLineHeight, textIndent: '24px' }}>
-                        The Subject Matter Expert shall extend academic and technical support for the classroom teaching session, including content delivery, validation of instructional materials, and other activities required for the successful production of the <strong>PM e-Vidya programme</strong>. He/She is requested to coordinate closely with the concerned PM e-Vidya and NIMI officials regarding the content, presentation methodology, reporting schedule, and other technical requirements for the classroom teaching shoot.
-                      </div>
-
-                      <div style={{ textAlign: 'justify', marginBottom: paraSpacing, fontSize: letterFontSize, lineHeight: letterLineHeight, textIndent: '24px' }}>
-                        The <strong>remuneration / honorarium</strong> for the assignment, along with reimbursement of <strong>Travelling Allowance (TA)</strong>, shall be paid by NIMI as per the prevailing NCERT norms based on the SME designation and eligibility, subject to submission of original travel tickets, boarding passes, and other supporting documents, wherever applicable <strong>(Balmer Lawrie &amp; Company Limited, Ashok Travels &amp; Tours, Indian Railway Catering and Tourism Corporation Ltd - IRCTC)</strong>.
-                      </div>
-
-                      <div style={{ textAlign: 'justify', marginBottom: paraSpacing, fontSize: letterFontSize, lineHeight: letterLineHeight, textIndent: '24px' }}>
-                        Your kind cooperation and valuable support towards the development of quality e-content for the Skill Development ecosystem will be highly solicited.
-                      </div>
+                      {/* Closing Paragraph */}
+                      <p style={{ textAlign: 'justify', margin: '0 0 18px 0', fontSize: letterFontSize, lineHeight: letterLineHeight }}>
+                        {letter.closingParagraph}
+                      </p>
                     </div>
 
-                    <div style={{ textAlign: 'right', marginTop: sigSpacing, marginBottom: '6px', fontSize: letterFontSize }}>
-                      Regards,
-                      <div style={{ height: isExtension ? '24px' : '36px' }} />
-                      <strong>{stageAParams.signatory}</strong>
+                    {/* Right-Aligned Closing & Designation */}
+                    <div style={{ textAlign: 'right', marginTop: '10px', marginBottom: '6px', fontSize: letterFontSize, fontWeight: 'bold', breakInside: 'avoid' }}>
+                      <div>{letter.regardsText}</div>
+                      <div style={{ height: '38px' }} />
+                      <div>{letter.signatoryText}</div>
                     </div>
                   </div>
                 );
               })()}
 
-              {renderOfficialFooter()}
+              <OfficialFooter />
             </div>
           </div>
         </div>
@@ -1541,6 +1653,14 @@ export default function DeputationClient({
               <div className={styles.previewActions}>
                 <button
                   type="button"
+                  className={styles.btnSecondary}
+                  onClick={handlePrintPreview}
+                  disabled={isGenerating}
+                >
+                  🖨️ Print
+                </button>
+                <button
+                  type="button"
                   className={styles.btnPrimary}
                   onClick={() => generatePDF(completionPrintRef, 'Work_Completion')}
                   disabled={isGenerating}
@@ -1560,7 +1680,7 @@ export default function DeputationClient({
 
             {/* A4 Printable Page Container */}
             <div className={styles.officialDocPage} ref={completionPrintRef}>
-              {renderOfficialHeader()}
+              <OfficialHeader />
 
               {(() => {
                 const bTrade = (stageBParams.trade || selectedEntry.trade || 'General').trim();
@@ -1724,11 +1844,11 @@ export default function DeputationClient({
                       <p style={{ margin: paraMargin }}>
                         This is to certify that <strong>{sme.name || 'Subject Matter Expert'}</strong>, <strong>Guest Expert / Subject Matter Expert (SME)</strong>, has successfully completed the <strong>{stageBParams.programmeName}</strong> for the <strong>{bTrade}</strong> {isBMultipleTrades ? 'trades' : 'trade'} at the <strong>{stageBParams.location}</strong>, during the period from <strong>{formatDateDot(stageBParams.startDate)}</strong> to <strong>{formatDateDot(stageBParams.endDate)}</strong>.
                       </p>
-                      
+
                       <p style={{ margin: paraMargin }}>
                         As the <strong>Guest Expert / Subject Matter Expert (SME)</strong>, <strong>{sme.name || 'the SME'}</strong> effectively delivered the assigned classroom sessions in accordance with the approved curriculum, ensuring technical accuracy, instructional quality, and compliance with the applicable standards for PM e-Vidya digital learning content.
                       </p>
-                      
+
                       <p style={{ margin: leadInMargin }}>
                         The following topics were successfully delivered and recorded for integration into the PM e-Vidya Digital Learning Platform:
                       </p>
@@ -1857,7 +1977,7 @@ export default function DeputationClient({
                 );
               })()}
 
-              {renderOfficialFooter()}
+              <OfficialFooter />
             </div>
           </div>
         </div>
@@ -2246,18 +2366,18 @@ export default function DeputationClient({
               const orderedSlots = isAlreadyContiguous
                 ? rawSlots
                 : (() => {
-                    const groups = new Map<string, any[]>();
-                    for (const s of rawSlots) {
-                      const pk = getSlotPerson(s).personKey;
-                      if (!groups.has(pk)) groups.set(pk, []);
-                      groups.get(pk)!.push(s);
-                    }
-                    const flattened: any[] = [];
-                    for (const group of groups.values()) {
-                      flattened.push(...group);
-                    }
-                    return flattened;
-                  })();
+                  const groups = new Map<string, any[]>();
+                  for (const s of rawSlots) {
+                    const pk = getSlotPerson(s).personKey;
+                    if (!groups.has(pk)) groups.set(pk, []);
+                    groups.get(pk)!.push(s);
+                  }
+                  const flattened: any[] = [];
+                  for (const group of groups.values()) {
+                    flattened.push(...group);
+                  }
+                  return flattened;
+                })();
 
               // Build grouped row metadata with vertical cell merge span for both Person and Trade
               const groupedRows: Array<{

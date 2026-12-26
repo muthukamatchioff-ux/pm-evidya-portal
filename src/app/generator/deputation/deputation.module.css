@@ -531,28 +531,43 @@
   break-after: avoid;
 }
 
-/* Dedicated container for Official Documents (Approval Letter & Work Completion) - Strictly 1 A4 Portrait Page */
+@font-face {
+  font-family: 'ArimoLocal';
+  src: url('/fonts/Arimo-Regular.ttf') format('truetype');
+  font-weight: 400;
+  font-style: normal;
+  font-display: swap;
+}
+
+@font-face {
+  font-family: 'ArimoLocal';
+  src: url('/fonts/Arimo-Bold.ttf') format('truetype');
+  font-weight: 700;
+  font-style: normal;
+  font-display: swap;
+}
+
+/* Dedicated container for Official Documents (Approval Letter & Work Completion) - A4 Portrait */
 .officialDocPage {
   width: 210mm;
-  height: 296mm;
-  max-height: 296mm;
-  min-height: 296mm;
+  min-height: 297mm;
   background: white;
   border: 1px solid #cbd5e1;
   box-shadow: 0 4px 16px rgba(0, 0, 0, 0.12);
-  padding: 10mm 15mm 28mm 15mm;
+  padding: 6mm 15mm 7mm 15mm;
   position: relative;
   font-family: 'Times New Roman', Times, serif;
   color: #000;
   box-sizing: border-box;
-  line-height: 1.45;
-  overflow: hidden;
-  page-break-inside: avoid;
-  page-break-after: avoid;
-  break-inside: avoid;
-  break-after: avoid;
+  line-height: 1.42;
+  overflow: visible;
   display: flex;
   flex-direction: column;
+}
+
+/* Stage A matches Approval Letters Template.pdf Arial Regular / Bold typography */
+.stageADocPage {
+  font-family: 'ArimoLocal', Arial, 'Nirmala UI', sans-serif !important;
 }
 
 .watermarkDraft {
@@ -648,9 +663,7 @@
   :global(html), :global(body) {
     margin: 0 !important;
     padding: 0 !important;
-    height: 100% !important;
-    max-height: 100% !important;
-    overflow: hidden !important;
+    height: auto !important;
     background: #ffffff !important;
     -webkit-print-color-adjust: exact !important;
     print-color-adjust: exact !important;
@@ -683,27 +696,22 @@
     left: 0 !important;
     top: 0 !important;
     width: 210mm !important;
-    height: 296mm !important;
-    max-height: 296mm !important;
-    min-height: 296mm !important;
-    padding: 10mm 15mm 28mm 15mm !important;
+    min-height: 297mm !important;
+    height: auto !important;
+    max-height: none !important;
+    padding: 6mm 15mm 7mm 15mm !important;
     border: none !important;
     box-shadow: none !important;
     margin: 0 !important;
-    overflow: hidden !important;
-    page-break-inside: avoid !important;
-    page-break-after: avoid !important;
-    break-inside: avoid !important;
-    break-after: avoid !important;
+    overflow: visible !important;
     display: flex !important;
     flex-direction: column !important;
   }
   .officialDocFooter,
   .officialFooter {
-    position: absolute !important;
-    bottom: 8mm !important;
-    left: 15mm !important;
-    width: calc(210mm - 30mm) !important;
+    position: static !important;
+    width: 100% !important;
+    margin-top: auto !important;
     box-sizing: border-box !important;
     visibility: visible !important;
   }
