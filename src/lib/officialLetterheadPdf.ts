@@ -3,7 +3,7 @@ import {
   buildFormattedStageALetter,
   formatDateDot,
   FormattedStageALetterModel,
-  STAGE_A_FIT_TIERS,
+  runStageABinarySearchFit,
   STAGE_A_OVERFLOW_MESSAGE,
   StageADataInput,
   StageAEntryInput,
@@ -41,7 +41,7 @@ const HEADER_RULE_Y_MM = 56.8;
 const STAGE_A_START_Y_MM = 62.0; // ~2.6mm clear gap below blue header rule (1 blank line removed)
 const BODY_START_Y_MM = 65.4;
 const FOOTER_RULE_Y_MM = 263.8;
-const BODY_MAX_Y_MM = 261.8;
+const BODY_MAX_Y_MM = 259.5;
 
 async function fetchAsBase64String(url: string): Promise<string | null> {
   const dataUri = await fetchAsDataUri(url);
@@ -521,7 +521,7 @@ function renderStageAWithTier(
   doc.setFont(font, 'bold');
   doc.setFontSize(tier.refFontPt);
   doc.text(toPdfSafeText(model.referenceNumber, hasArimo), PAGE_MARGIN_X_MM, cursor.y);
-  doc.text(toPdfSafeText(model.letterDateText, hasArimo), A4_WIDTH_MM - PAGE_MARGIN_X_MM - 18, cursor.y, {
+  doc.text(toPdfSafeText(model.letterDateText, hasArimo), A4_WIDTH_MM - PAGE_MARGIN_X_MM, cursor.y, {
     align: 'right',
   });
   cursor.y += tier.refGapMm;
@@ -645,15 +645,15 @@ function renderStageAWithTier(
   });
 
   // 12. Regards + reserved 18-20mm handwritten signature space + Signatory (never collapsed)
-  const sigCenterX = A4_WIDTH_MM - PAGE_MARGIN_X_MM - 13;
+  const sigRightX = A4_WIDTH_MM - PAGE_MARGIN_X_MM;
   doc.setFont(font, 'bold');
   doc.setFontSize(bodySize);
-  doc.text(toPdfSafeText(model.regardsText, hasArimo), sigCenterX, cursor.y, {
-    align: 'center',
+  doc.text(toPdfSafeText(model.regardsText, hasArimo), sigRightX, cursor.y, {
+    align: 'right',
   });
   cursor.y += tier.signatureDropMm;
-  doc.text(toPdfSafeText(model.signatoryText, hasArimo), sigCenterX, cursor.y, {
-    align: 'center',
+  doc.text(toPdfSafeText(model.signatoryText, hasArimo), sigRightX, cursor.y, {
+    align: 'right',
   });
 
   return cursor.y;
@@ -673,29 +673,23 @@ export function measureStageAPdfFit(
   assets: LetterheadPdfAssetPack = {}
 ): StageAPdfFitResult {
   const model = buildFormattedStageALetter(params, sme, entry);
-  for (const tier of STAGE_A_FIT_TIERS) {
-    const probeDoc = new jsPDF({ unit: 'mm', format: 'a4', orientation: 'portrait' });
-    const hasArimo = registerUnicodeFontFamily(probeDoc, 'Arimo', 'Arimo', assets.arimoRegular, assets.arimoBold);
-    const endY = renderStageAWithTier(probeDoc, model, tier, hasArimo, assets, true);
-    if (endY <= BODY_MAX_Y_MM) {
-      return { fits: true, tier, finalYMm: endY };
+  const probeDoc = new jsPDF({ unit: 'mm', format: 'a4', orientation: 'portrait' });
+  const hasArimo = registerUnicodeFontFamily(probeDoc, 'Arimo', 'Arimo', assets.arimoRegular, assets.arimoBold);
+  let probeCount = 0;
+
+  const res = runStageABinarySearchFit((candidateSpec) => {
+    if (probeCount > 0) {
+      probeDoc.addPage();
+      probeDoc.deletePage(1);
     }
-  }
-  const lastTier = STAGE_A_FIT_TIERS[STAGE_A_FIT_TIERS.length - 1];
-  const fallbackProbe = new jsPDF({ unit: 'mm', format: 'a4', orientation: 'portrait' });
-  const hasArimo = registerUnicodeFontFamily(
-    fallbackProbe,
-    'Arimo',
-    'Arimo',
-    assets.arimoRegular,
-    assets.arimoBold
-  );
-  const finalYMm = renderStageAWithTier(fallbackProbe, model, lastTier, hasArimo, assets, true);
+    probeCount += 1;
+    return renderStageAWithTier(probeDoc, model, candidateSpec, hasArimo, assets, true);
+  }, BODY_MAX_Y_MM);
   return {
-    fits: false,
-    tier: lastTier,
-    finalYMm,
-    overflowMessage: STAGE_A_OVERFLOW_MESSAGE,
+    fits: res.fits,
+    tier: res.spec,
+    finalYMm: res.finalYMm,
+    overflowMessage: res.overflowMessage,
   };
 }
 

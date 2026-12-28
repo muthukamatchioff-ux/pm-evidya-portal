@@ -11,8 +11,9 @@ import { render, screen, fireEvent, waitFor } from '@testing-library/react';
 const mockPush = jest.fn();
 const mockRefresh = jest.fn();
 const mockSaveCommunicationsStage = jest.fn();
-const mockDownloadStageAPdf = jest.fn(async () => {});
-const mockDownloadStageBPdf = jest.fn(async () => {});
+const mockDownloadStageAPdf = jest.fn(async (...args: unknown[]) => { void args; });
+const mockDownloadStageBPdf = jest.fn(async (...args: unknown[]) => { void args; });
+const mockDownloadStageADocx = jest.fn(async (...args: unknown[]) => { void args; });
 const mockExportWord = jest.fn();
 const mockGetOfficialImages = jest.fn(async () => [
   { contentLocation: 'letterhead-nimi.png', base64: 'AAA' },
@@ -39,8 +40,13 @@ jest.mock('@/app/generator/deputation/actions', () => ({
 
 jest.mock('@/lib/officialLetterheadPdf', () => ({
   __esModule: true,
-  downloadStageAPdf: () => mockDownloadStageAPdf(),
-  downloadStageBPdf: () => mockDownloadStageBPdf(),
+  downloadStageAPdf: (...args: unknown[]) => mockDownloadStageAPdf(...args),
+  downloadStageBPdf: (...args: unknown[]) => mockDownloadStageBPdf(...args),
+}));
+
+jest.mock('@/lib/stageADocxExport', () => ({
+  __esModule: true,
+  downloadStageADocx: (...args: unknown[]) => mockDownloadStageADocx(...args),
 }));
 
 jest.mock('@/lib/mhtmlDocxExport', () => {
@@ -144,7 +150,8 @@ describe('PM e-Vidya Stage A & Stage B UI Preview, Download, Print & Save Integr
     expect(document.body.textContent || '').toContain('Solar Technician Electrical Trade');
     expect(document.body.textContent || '').toContain('for the trade Solar Technician Electrical - Reg.');
 
-    // Stage A Print, PDF, DOCX, Save
+    // Stage A Print, PDF, OOXML DOCX, Save (Admin does NOT see Viewer Temporary button)
+    expect(screen.queryByRole('button', { name: /\+ Generate Temporary Approval Letter/i })).toBeNull();
     fireEvent.click(screen.getByRole('button', { name: /Print/i }));
     expect(window.print).toHaveBeenCalledTimes(1);
 
@@ -152,7 +159,8 @@ describe('PM e-Vidya Stage A & Stage B UI Preview, Download, Print & Save Integr
     await waitFor(() => expect(mockDownloadStageAPdf).toHaveBeenCalledTimes(1));
 
     fireEvent.click(screen.getByRole('button', { name: /Download DOCX/i }));
-    await waitFor(() => expect(mockExportWord).toHaveBeenCalledTimes(1));
+    await waitFor(() => expect(mockDownloadStageADocx).toHaveBeenCalledTimes(1));
+    expect(mockExportWord).not.toHaveBeenCalled();
 
     fireEvent.click(screen.getByRole('button', { name: /Save Parameters/i }));
     await waitFor(() =>
@@ -185,5 +193,96 @@ describe('PM e-Vidya Stage A & Stage B UI Preview, Download, Print & Save Integr
     fireEvent.click(screen.getByRole('button', { name: /STAGE C: SME Remuneration/i }));
     expect(screen.queryByTestId('official-letterhead-header')).toBeNull();
     expect(screen.queryByTestId('official-letterhead-footer')).toBeNull();
+  });
+
+  it('TEST 09: Viewer can use Temporary Approval Letter purely in-memory (multi-SME, custom salutation, PDF/DOCX filenames, zero DB/storage writes)', async () => {
+    const setItemSpy = jest.spyOn(Storage.prototype, 'setItem');
+    render(<DeputationClient initialWorkEntries={[]} userRole="VIEWER" />);
+
+    const triggerBtn = screen.getByRole('button', { name: /\+ Generate Temporary Approval Letter/i });
+    fireEvent.click(triggerBtn);
+
+    expect(screen.getByTestId('viewer-temp-mode-banner')).toBeTruthy();
+
+    fireEvent.change(screen.getByLabelText('Reference Number'), {
+      target: { value: 'NIMI/MS/T-11022/MM/2026/TEMP-01' },
+    });
+    fireEvent.change(screen.getByLabelText('Letter Date'), {
+      target: { value: '2026-12-28' },
+    });
+    fireEvent.change(screen.getByLabelText('Institution Name'), {
+      target: { value: 'Govt ITI Guindy' },
+    });
+    fireEvent.change(screen.getByLabelText('Institution Address'), {
+      target: { value: 'Chennai - 600032' },
+    });
+    fireEvent.change(screen.getByLabelText('SME 1 Salutation'), {
+      target: { value: 'Ms.' },
+    });
+    fireEvent.change(screen.getByLabelText('SME 1 Full Name'), {
+      target: { value: 'Priya' },
+    });
+
+    // Add second SME with custom 'Other' salutation
+    fireEvent.click(screen.getByRole('button', { name: /\+ Add SME/i }));
+    fireEvent.change(screen.getByLabelText('SME 2 Salutation'), {
+      target: { value: 'Other' },
+    });
+    fireEvent.change(screen.getByLabelText('SME 2 Custom Salutation'), {
+      target: { value: 'Er.' },
+    });
+    fireEvent.change(screen.getByLabelText('SME 2 Full Name'), {
+      target: { value: 'Muthu Kamatchi' },
+    });
+
+    fireEvent.change(screen.getByLabelText('Trade Name'), {
+      target: { value: 'Digital Pedagogy & Curriculum Standards' },
+    });
+    fireEvent.change(screen.getByLabelText('Signatory Designation'), {
+      target: { value: 'Joint Director / HOO' },
+    });
+
+    // Verify live preview updates immediately
+    const bodyText = document.body.textContent || '';
+    expect(bodyText).toContain('NIMI/MS/T-11022/MM/2026/TEMP-01');
+    expect(bodyText).toContain('Ms. Priya');
+    expect(bodyText).toContain('Er. Muthu Kamatchi');
+    expect(bodyText).toContain('Govt ITI Guindy');
+    expect(bodyText).toContain('Digital Pedagogy & Curriculum Standards');
+    expect(bodyText).toContain('Joint Director / HOO');
+
+    // Preview, Download PDF & Word (.docx) with Approval_Letter_<SME_Name>_<Date>.* filenames
+    fireEvent.click(screen.getByRole('button', { name: /Preview Approval Letter/i }));
+    fireEvent.click(screen.getByRole('button', { name: /Download PDF/i }));
+    await waitFor(() =>
+      expect(mockDownloadStageAPdf).toHaveBeenCalledWith(
+        expect.objectContaining({ tradeOverride: 'Digital Pedagogy & Curriculum Standards' }),
+        expect.anything(),
+        expect.anything(),
+        'Approval_Letter_Priya_28.12.2026.pdf'
+      )
+    );
+
+    fireEvent.click(screen.getByRole('button', { name: /Download Word \(\.docx\)/i }));
+    await waitFor(() =>
+      expect(mockDownloadStageADocx).toHaveBeenCalledWith(
+        expect.objectContaining({ referenceNumberOverride: 'NIMI/MS/T-11022/MM/2026/TEMP-01' }),
+        expect.anything(),
+        expect.anything(),
+        'Approval_Letter_Priya_28.12.2026.docx',
+        expect.anything()
+      )
+    );
+
+    // Zero database saves & zero browser storage writes
+    expect(mockSaveCommunicationsStage).not.toHaveBeenCalled();
+    expect(setItemSpy).not.toHaveBeenCalled();
+
+    // Clear Form & Cancel reset cleanly
+    fireEvent.click(screen.getByRole('button', { name: /Clear Form/i }));
+    expect((screen.getByLabelText('SME 1 Full Name') as HTMLInputElement).value).toBe('');
+    fireEvent.click(screen.getByRole('button', { name: /Cancel/i }));
+    expect(screen.queryByTestId('viewer-temp-mode-banner')).toBeNull();
+    setItemSpy.mockRestore();
   });
 });

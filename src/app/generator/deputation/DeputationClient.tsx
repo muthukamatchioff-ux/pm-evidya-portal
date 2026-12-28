@@ -15,19 +15,72 @@ import {
   getLogoBase64,
   getOfficialLetterheadImagesBase64,
   exportMhtmlWordDocument,
-  buildApprovalLetterWordHtml,
   buildWorkCompletionWordHtml,
   buildRemunerationWordHtml
 } from '@/lib/mhtmlDocxExport';
 import { OfficialHeader, OfficialFooter } from '@/components/OfficialLetterhead';
 import {
   buildFormattedStageALetter,
+  computeStageALayoutSpec,
   estimateStageAFitResult,
+  formatDateDot as formatStageADateDot,
   splitSalutationAndName,
-  STAGE_A_FIT_TIERS,
+  STAGE_A_MAX_BODY_FONT_PT,
+  STAGE_A_MIN_BODY_FONT_PT,
   STAGE_A_OVERFLOW_MESSAGE,
+  StageADataInput,
+  StageAEntryInput,
+  StageAFitTierSpec,
+  StageASmeInput,
   StageAValidationError,
 } from '@/lib/stageALetterFormatter';
+
+type TempSalutation = 'Shri.' | 'Smt.' | 'Ms.' | 'Dr.' | 'Other';
+
+interface TempSmeRow {
+  id: string;
+  salutation: TempSalutation;
+  customSalutation: string;
+  fullName: string;
+}
+
+interface TempApprovalFormState {
+  referenceNumber: string;
+  letterDate: string;
+  recipientDesignation: string;
+  institutionName: string;
+  institutionAddress: string;
+  smes: TempSmeRow[];
+  tradeName: string;
+  shootingStartDate: string;
+  shootingDuration: string;
+  shootingLocation: string;
+  signatoryDesignation: string;
+}
+
+function createInitialTempApprovalForm(): TempApprovalFormState {
+  const today = new Date().toISOString().split('T')[0];
+  return {
+    referenceNumber: `NIMI/MS/T-11022/MM/${new Date().getFullYear()}/`,
+    letterDate: today,
+    recipientDesignation: 'The Principal',
+    institutionName: '',
+    institutionAddress: '',
+    smes: [
+      {
+        id: 'temp-sme-1',
+        salutation: 'Shri.',
+        customSalutation: '',
+        fullName: '',
+      },
+    ],
+    tradeName: '',
+    shootingStartDate: today,
+    shootingDuration: '02 weeks',
+    shootingLocation: 'NIMI, Chennai',
+    signatoryDesignation: 'Joint Director',
+  };
+}
 
 interface DeputationClientProps {
   initialWorkEntries: any[];
@@ -153,6 +206,7 @@ export default function DeputationClient({
   preselectedEpicId
 }: DeputationClientProps) {
   const router = useRouter();
+  const isViewer = String(userRole || '').toUpperCase() === 'VIEWER';
   const isReadOnly = userRole === 'VIEWER' || userRole === 'HIGHER_OFFICIAL_VIEWER';
   const [entries, setEntries] = useState<any[]>(initialWorkEntries || []);
   const lastLoadedEntryIdRef = useRef<string | null>(null);
@@ -264,8 +318,16 @@ export default function DeputationClient({
   const [isSavingA, setIsSavingA] = useState(false);
   const [hasSavedDocA, setHasSavedDocA] = useState(false);
   const [docALastSavedAt, setDocALastSavedAt] = useState<string | null>(null);
-  const [stageAFitTier, setStageAFitTier] = useState<number>(0);
+  const [stageAFitSpec, setStageAFitSpec] = useState<StageAFitTierSpec>(() =>
+    computeStageALayoutSpec(STAGE_A_MAX_BODY_FONT_PT, 0)
+  );
   const [stageAFitOverflow, setStageAFitOverflow] = useState<boolean>(false);
+  const [isTempApprovalMode, setIsTempApprovalMode] = useState<boolean>(false);
+  const [tempApprovalForm, setTempApprovalForm] = useState<TempApprovalFormState>(() =>
+    createInitialTempApprovalForm()
+  );
+  const tempSmeSeqRef = useRef<number>(2);
+  const domCompactionRef = useRef<number>(0);
 
   // Stage B State
   const [stageBParams, setStageBParams] = useState<StageBParameters>({
@@ -448,41 +510,115 @@ export default function DeputationClient({
     }
   }, [selectedEntryId, entries]);
 
-  // Reset Stage A single-page auto-fit tier whenever Stage A inputs or selected SME changes
-  useEffect(() => {
-    setStageAFitTier(0);
-    setStageAFitOverflow(false);
-  }, [stageAParams, selectedEntryId, activeStage]);
+  // Active Stage A document context (either EPIC DB-backed Stage A or Viewer In-Memory Temporary Mode)
+  const activeStageAContext = useMemo<{
+    isTemporary: boolean;
+    params: StageADataInput;
+    sme: StageASmeInput;
+    entry: StageAEntryInput;
+    previewTitle: string;
+    pdfFilename: string;
+    docxFilename: string;
+  }>(() => {
+    if (isViewer && isTempApprovalMode) {
+      const resolvedRows = tempApprovalForm.smes.map((row) => {
+        const sal = row.salutation === 'Other' ? row.customSalutation.trim() : row.salutation;
+        const name = row.fullName.trim();
+        return { sal, name, combined: [sal, name].filter(Boolean).join(' ').trim() };
+      });
+      const primaryRow = resolvedRows[0] || { sal: 'Shri.', name: '', combined: 'Shri. Subject Matter Expert' };
+      const nonEmptyCombined = resolvedRows.map((r) => r.combined).filter(Boolean);
+      const rawSmeName = primaryRow.name || 'Temporary_SME';
+      const smeClean = rawSmeName.replace(/[^a-zA-Z0-9]+/g, '_').replace(/^_+|_+$/g, '') || 'SME';
+      const dateRaw = formatStageADateDot(tempApprovalForm.letterDate) || tempApprovalForm.letterDate || new Date().toISOString().split('T')[0];
+      const dateClean = dateRaw.replace(/[^a-zA-Z0-9.]+/g, '_');
 
-  // Measure actual rendered Stage A height and compact progressively down to min 8pt if needed
+      return {
+        isTemporary: true,
+        params: {
+          referenceNumberOverride: tempApprovalForm.referenceNumber || `NIMI/MS/T-11022/MM/${new Date().getFullYear()}/`,
+          letterDate: tempApprovalForm.letterDate,
+          recipientDesignation: tempApprovalForm.recipientDesignation || 'The Principal',
+          recipientInst: tempApprovalForm.institutionName,
+          recipientLoc: tempApprovalForm.institutionAddress,
+          salutation: primaryRow.sal,
+          smeListOverride:
+            nonEmptyCombined.length > 0 && resolvedRows.some((r) => Boolean(r.name))
+              ? resolvedRows.map((r) =>
+                  r.name ? r.combined : `${r.sal || 'Shri.'} Subject Matter Expert`.trim()
+                )
+              : undefined,
+          tradeOverride: tempApprovalForm.tradeName,
+          startDate: tempApprovalForm.shootingStartDate,
+          duration: tempApprovalForm.shootingDuration || '02 weeks',
+          shootingLocation: tempApprovalForm.shootingLocation || 'NIMI, Chennai',
+          signatory: tempApprovalForm.signatoryDesignation || 'Joint Director',
+        },
+        sme: {
+          name: primaryRow.name || null,
+          institute: tempApprovalForm.institutionName || null,
+          address: tempApprovalForm.institutionAddress || null,
+        },
+        entry: {
+          trade: tempApprovalForm.tradeName || null,
+        },
+        previewTitle: 'Temporary Approval Letter Preview (In-Memory Only)',
+        pdfFilename: `Approval_Letter_${smeClean}_${dateClean}.pdf`,
+        docxFilename: `Approval_Letter_${smeClean}_${dateClean}.docx`,
+      };
+    }
+
+    const curSme: StageASmeInput = selectedEntry?.sme || {};
+    const epicClean = selectedEntry ? getEpicId(selectedEntry.epicSequence).replace(/\s+/g, '_') : 'EPIC';
+    const smeClean = (selectedEntry?.sme?.name || 'SME').replace(/[^a-zA-Z0-9]/g, '_');
+
+    return {
+      isTemporary: false,
+      params: stageAParams,
+      sme: curSme,
+      entry: selectedEntry || {},
+      previewTitle: `Approval Letter Preview — ${selectedEntry ? getEpicId(selectedEntry.epicSequence) : 'Stage A'}`,
+      pdfFilename: `Approval_Letter_${epicClean}_${smeClean}.pdf`,
+      docxFilename: `Approval_Letter_${epicClean}_${smeClean}.docx`,
+    };
+  }, [isViewer, isTempApprovalMode, tempApprovalForm, stageAParams, selectedEntry]);
+
+  // Compute optimal binary-search Stage A layout spec whenever active Stage A inputs change
   useEffect(() => {
-    if (activeStage !== 'STAGE_A' || !selectedEntry) return;
+    if (activeStage !== 'STAGE_A') return;
+    if (!activeStageAContext.isTemporary && !selectedEntry) return;
+    const est = estimateStageAFitResult(
+      buildFormattedStageALetter(activeStageAContext.params, activeStageAContext.sme, activeStageAContext.entry),
+      197.5
+    );
+    domCompactionRef.current = est.tier.bodyFontPt <= STAGE_A_MIN_BODY_FONT_PT ? 0.2 : 0;
+    setStageAFitSpec(est.tier);
+    setStageAFitOverflow(!est.fits);
+  }, [activeStage, activeStageAContext, selectedEntry]);
+
+  // Verify live rendered DOM Stage A page fits strictly inside one A4 sheet; step down only if DOM wraps taller
+  useEffect(() => {
+    if (activeStage !== 'STAGE_A') return;
+    if (!activeStageAContext.isTemporary && !selectedEntry) return;
+    if (stageAFitOverflow) return;
     const el = approvalPrintRef.current;
     if (!el) return;
 
     const pageWidthPx = el.offsetWidth;
     const oneA4PagePx = pageWidthPx > 0 ? Math.floor((pageWidthPx / 210) * 297) : 0;
-
-    if (pageWidthPx > 0 && oneA4PagePx > 0) {
-      if (el.scrollHeight > oneA4PagePx + 2) {
-        if (stageAFitTier < STAGE_A_FIT_TIERS.length - 1) {
-          setStageAFitTier((prev) => Math.min(prev + 1, STAGE_A_FIT_TIERS.length - 1));
-        } else {
-          setStageAFitOverflow(true);
-        }
+    if (pageWidthPx > 0 && oneA4PagePx > 0 && el.scrollHeight > oneA4PagePx + 2) {
+      if (stageAFitSpec.bodyFontPt > STAGE_A_MIN_BODY_FONT_PT + 0.05) {
+        const nextFont = Math.max(STAGE_A_MIN_BODY_FONT_PT, Math.round((stageAFitSpec.bodyFontPt - 0.25) * 20) / 20);
+        setStageAFitSpec(computeStageALayoutSpec(nextFont, 0));
+      } else if (domCompactionRef.current < 1) {
+        const nextComp = Math.min(1, Math.round((domCompactionRef.current + 0.25) * 100) / 100);
+        domCompactionRef.current = nextComp;
+        setStageAFitSpec(computeStageALayoutSpec(STAGE_A_MIN_BODY_FONT_PT, nextComp));
+      } else {
+        setStageAFitOverflow(true);
       }
-      return;
     }
-
-    const est = estimateStageAFitResult(buildFormattedStageALetter(stageAParams, selectedEntry?.sme, selectedEntry));
-    const idx = STAGE_A_FIT_TIERS.findIndex((t) => t.tier === est.tier.tier);
-    if (!est.fits) {
-      setStageAFitTier(STAGE_A_FIT_TIERS.length - 1);
-      setStageAFitOverflow(true);
-    } else if (idx >= 0 && idx !== stageAFitTier) {
-      setStageAFitTier(idx);
-    }
-  }, [activeStage, selectedEntry, stageAParams, stageAFitTier]);
+  }, [activeStage, activeStageAContext, selectedEntry, stageAFitSpec, stageAFitOverflow]);
 
   const initDefaultStageA = (entry: any, sme: any) => {
     const startDate = entry.attendanceFrom
@@ -795,7 +931,8 @@ export default function DeputationClient({
 
   // Export PDF Handler - Stage A & Stage B use selectable-text PDF engine with extracted letterhead assets
   const generatePDF = async (ref: React.RefObject<HTMLDivElement | null>, docTypeLabel: string) => {
-    if (!selectedEntry) return;
+    if (docTypeLabel !== 'Approval_Letter' && !selectedEntry) return;
+    if (docTypeLabel === 'Approval_Letter' && !activeStageAContext.isTemporary && !selectedEntry) return;
     const element = ref.current;
     if (!element && docTypeLabel === 'Remuneration_Note') return;
 
@@ -807,9 +944,12 @@ export default function DeputationClient({
       element.style.border = 'none';
     }
     try {
-      const epicClean = getEpicId(selectedEntry.epicSequence).replace(/\s+/g, '_');
-      const smeClean = (selectedEntry.sme?.name || 'SME').replace(/[^a-zA-Z0-9]/g, '_');
-      const filename = `${docTypeLabel}_${epicClean}_${smeClean}.pdf`;
+      const epicClean = selectedEntry ? getEpicId(selectedEntry.epicSequence).replace(/\s+/g, '_') : 'EPIC';
+      const smeClean = (selectedEntry?.sme?.name || 'SME').replace(/[^a-zA-Z0-9]/g, '_');
+      const filename =
+        docTypeLabel === 'Approval_Letter'
+          ? activeStageAContext.pdfFilename
+          : `${docTypeLabel}_${epicClean}_${smeClean}.pdf`;
 
       if (docTypeLabel === 'Approval_Letter') {
         if (stageAFitOverflow) {
@@ -817,12 +957,17 @@ export default function DeputationClient({
           return;
         }
         const { downloadStageAPdf } = await import('@/lib/officialLetterheadPdf');
-        await downloadStageAPdf(stageAParams, sme, selectedEntry, filename);
+        await downloadStageAPdf(
+          activeStageAContext.params,
+          activeStageAContext.sme,
+          activeStageAContext.entry,
+          filename
+        );
       } else if (docTypeLabel === 'Work_Completion') {
         const { downloadStageBPdf } = await import('@/lib/officialLetterheadPdf');
         await downloadStageBPdf(
           { ...stageBParams, ratePerDay: effectiveRatePerDay },
-          sme,
+          selectedEntry.sme || {},
           { ...selectedEntry, ratePerDay: effectiveRatePerDay },
           filename
         );
@@ -856,32 +1001,44 @@ export default function DeputationClient({
     }
   };
 
-  // Export DOCX Handler - Native Word MHTML with Embedded Logos & Preview-Faithful Structure
+  // Export DOCX Handler - Stage A uses genuine OOXML (.docx); Stage B & C preserve MHTML (.doc)
   const generateDOCX = async (ref: React.RefObject<HTMLDivElement | null>, docTypeLabel: string) => {
-    if (!selectedEntry) return;
+    if (docTypeLabel !== 'Approval_Letter' && !selectedEntry) return;
+    if (docTypeLabel === 'Approval_Letter' && !activeStageAContext.isTemporary && !selectedEntry) return;
 
     try {
-      if (docTypeLabel === 'Approval_Letter' && stageAFitOverflow) {
-        showToast(STAGE_A_OVERFLOW_MESSAGE, 'error');
+      if (docTypeLabel === 'Approval_Letter') {
+        if (stageAFitOverflow) {
+          showToast(STAGE_A_OVERFLOW_MESSAGE, 'error');
+          return;
+        }
+        showToast('Preparing Word (.docx) document with official letterhead...', 'info');
+        const { downloadStageADocx } = await import('@/lib/stageADocxExport');
+        await downloadStageADocx(
+          activeStageAContext.params,
+          activeStageAContext.sme,
+          activeStageAContext.entry,
+          activeStageAContext.docxFilename,
+          stageAFitSpec
+        );
+        showToast(`✓ Downloaded ${activeStageAContext.docxFilename} successfully!`, 'success');
         return;
       }
+
       showToast('Preparing Word document with embedded logo...', 'info');
       const epicClean = getEpicId(selectedEntry.epicSequence).replace(/\s+/g, '_');
       const smeClean = (selectedEntry.sme?.name || 'SME').replace(/[^a-zA-Z0-9]/g, '_');
       const filename = `${docTypeLabel}_${epicClean}_${smeClean}.doc`;
+      const curSme = selectedEntry.sme || {};
 
       let docHtml = '';
-      if (docTypeLabel === 'Approval_Letter') {
-        docHtml = buildApprovalLetterWordHtml(stageAParams, sme, selectedEntry, stageAFitTier);
-        const letterheadImages = await getOfficialLetterheadImagesBase64();
-        exportMhtmlWordDocument(docHtml, filename, undefined, letterheadImages);
-      } else if (docTypeLabel === 'Work_Completion') {
-        docHtml = buildWorkCompletionWordHtml({ ...stageBParams, ratePerDay: effectiveRatePerDay }, sme, { ...selectedEntry, ratePerDay: effectiveRatePerDay });
+      if (docTypeLabel === 'Work_Completion') {
+        docHtml = buildWorkCompletionWordHtml({ ...stageBParams, ratePerDay: effectiveRatePerDay }, curSme, { ...selectedEntry, ratePerDay: effectiveRatePerDay });
         const letterheadImages = await getOfficialLetterheadImagesBase64();
         exportMhtmlWordDocument(docHtml, filename, undefined, letterheadImages);
       } else if (docTypeLabel === 'Remuneration_Note') {
         const logoBase64 = await getLogoBase64();
-        docHtml = buildRemunerationWordHtml(stageCParams, sme, selectedEntry);
+        docHtml = buildRemunerationWordHtml(stageCParams, curSme, selectedEntry);
         exportMhtmlWordDocument(docHtml, filename, logoBase64);
       } else if (ref?.current) {
         const logoBase64 = await getLogoBase64();
@@ -911,20 +1068,90 @@ export default function DeputationClient({
     }
   };
 
-  if (!selectedEntry) {
+  // Viewer Temporary Approval Letter Handlers (strictly in-memory React state; never writes DB/storage)
+  const handleAddTempSme = () => {
+    const nextId = `temp-sme-${tempSmeSeqRef.current++}`;
+    setTempApprovalForm((prev) => ({
+      ...prev,
+      smes: [
+        ...prev.smes,
+        { id: nextId, salutation: 'Shri.', customSalutation: '', fullName: '' },
+      ],
+    }));
+  };
+
+  const handleRemoveTempSme = (rowId: string) => {
+    setTempApprovalForm((prev) => {
+      if (prev.smes.length <= 1) return prev;
+      return {
+        ...prev,
+        smes: prev.smes.filter((row) => row.id !== rowId),
+      };
+    });
+  };
+
+  const handleTempSmeChange = (rowId: string, field: keyof TempSmeRow, value: string) => {
+    setTempApprovalForm((prev) => ({
+      ...prev,
+      smes: prev.smes.map((row) => (row.id === rowId ? { ...row, [field]: value } : row)),
+    }));
+  };
+
+  const handleClearTempForm = () => {
+    setTempApprovalForm(createInitialTempApprovalForm());
+  };
+
+  const handleCancelTempMode = () => {
+    setTempApprovalForm(createInitialTempApprovalForm());
+    setIsTempApprovalMode(false);
+  };
+
+  const handlePreviewTempApprovalLetter = () => {
+    const est = estimateStageAFitResult(
+      buildFormattedStageALetter(activeStageAContext.params, activeStageAContext.sme, activeStageAContext.entry),
+      197.5
+    );
+    setStageAFitSpec(est.tier);
+    setStageAFitOverflow(!est.fits);
+    if (!est.fits) {
+      showToast(STAGE_A_OVERFLOW_MESSAGE, 'error');
+      return;
+    }
+    if (approvalPrintRef.current && typeof approvalPrintRef.current.scrollIntoView === 'function') {
+      approvalPrintRef.current.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    }
+    showToast('✓ Temporary Approval Letter preview updated (in-memory only).', 'success');
+  };
+
+  if (!selectedEntry && !(isViewer && isTempApprovalMode)) {
     return (
       <div style={{ padding: '40px', textAlign: 'center', background: 'white', borderRadius: '12px' }}>
         <h3>No SME Work Entries Found</h3>
         <p style={{ color: '#64748b' }}>Please add an SME through the Add New SME workflow first.</p>
-        <Link href="/smes/new" className="btn-primary" style={{ display: 'inline-block', marginTop: '12px' }}>
-          ➕ Add New SME
-        </Link>
+        <div style={{ display: 'flex', justifyContent: 'center', gap: '12px', flexWrap: 'wrap', marginTop: '14px' }}>
+          {isViewer && (
+            <button
+              type="button"
+              className={styles.btnPrimary}
+              onClick={() => {
+                setTempApprovalForm(createInitialTempApprovalForm());
+                setActiveStage('STAGE_A');
+                setIsTempApprovalMode(true);
+              }}
+            >
+              + Generate Temporary Approval Letter
+            </button>
+          )}
+          <Link href="/smes/new" className="btn-primary" style={{ display: 'inline-block' }}>
+            ➕ Add New SME
+          </Link>
+        </div>
       </div>
     );
   }
 
-  const sme = selectedEntry.sme || {};
-  const currentEpicId = getEpicId(selectedEntry.epicSequence);
+  const sme = selectedEntry?.sme || {};
+  const currentEpicId = selectedEntry ? getEpicId(selectedEntry.epicSequence) : 'TEMPORARY';
 
   return (
     <div className={styles.workflowContainer}>
@@ -993,423 +1220,720 @@ export default function DeputationClient({
         </div>
       </div>
 
-      {/* 1. Epic ID Selector & Search */}
-      <div className={styles.epicSelectorCard}>
-        <div className={styles.epicSelectorHeader}>
-          <div className={styles.epicSelectorTitle}>
-            <span>🔍</span> Step 1: Select Epic ID (Existing SME Records Only)
-          </div>
-          <span style={{ fontSize: '12px', color: '#64748b', fontWeight: 600 }}>
-            {filteredEntries.length} of {entries.length} Epic Records Available
-          </span>
-        </div>
-        <div className={styles.epicControlsRow}>
-          <div className={styles.searchInputWrapper}>
-            <span className={styles.searchIcon}>🔎</span>
-            <input
-              type="text"
-              className={styles.searchInput}
-              placeholder="Search Epic ID, SME Name, Trade, or Institute..."
-              value={searchTerm}
-              onChange={e => setSearchTerm(e.target.value)}
-            />
-          </div>
-          <select
-            className={styles.selectDropdown}
-            value={selectedEntry.id}
-            onChange={e => setSelectedEntryId(e.target.value)}
-          >
-            {filteredEntries.map(entryItem => (
-              <option key={entryItem.id} value={entryItem.id}>
-                {getEpicId(entryItem.epicSequence)} &mdash; {entryItem.sme?.name || 'Unknown SME'} ({entryItem.trade || 'General'})
-              </option>
-            ))}
-          </select>
-        </div>
-      </div>
-
-      {/* 2. Read-Only SME Information Banner (Source of Truth) */}
-      <div className={styles.smeInfoBanner}>
-        <div className={styles.smeBannerHeader}>
-          <div style={{ display: 'flex', alignItems: 'center', gap: '10px', flexWrap: 'wrap' }}>
-            <span className={styles.sourceBadge}>
-              🔒 SOURCE OF TRUTH: ADD NEW SME RECORD (READ-ONLY)
-            </span>
-            <span style={{ fontSize: '12.5px', color: '#475569', fontWeight: 600 }}>
-              Retrieved automatically from database relationships &mdash; No re-entry required
-            </span>
-          </div>
-          <span className={styles.epicIdPill}>{currentEpicId}</span>
-        </div>
-
-        <div className={styles.smeGrid}>
-          {/* 1. SME Name */}
-          <div className={styles.smeFieldItem}>
-            <span className={styles.smeFieldLabel}>SME Name</span>
-            {sme.name ? (
-              <span className={styles.smeFieldValue}>{sme.name}</span>
-            ) : (
-              <span className={styles.missingField}>Missing in SME Record</span>
-            )}
+      {/* 1. Epic ID Selector & 2. Read-Only SME Banner (shown when EPIC records exist) */}
+      {selectedEntry && (
+        <>
+          <div className={styles.epicSelectorCard}>
+            <div className={styles.epicSelectorHeader}>
+              <div className={styles.epicSelectorTitle}>
+                <span>🔍</span> Step 1: Select Epic ID (Existing SME Records Only)
+              </div>
+              <span style={{ fontSize: '12px', color: '#64748b', fontWeight: 600 }}>
+                {filteredEntries.length} of {entries.length} Epic Records Available
+              </span>
+            </div>
+            <div className={styles.epicControlsRow}>
+              <div className={styles.searchInputWrapper}>
+                <span className={styles.searchIcon}>🔎</span>
+                <input
+                  type="text"
+                  className={styles.searchInput}
+                  placeholder="Search Epic ID, SME Name, Trade, or Institute..."
+                  value={searchTerm}
+                  onChange={e => setSearchTerm(e.target.value)}
+                />
+              </div>
+              <select
+                className={styles.selectDropdown}
+                value={selectedEntry.id}
+                onChange={e => setSelectedEntryId(e.target.value)}
+              >
+                {filteredEntries.map(entryItem => (
+                  <option key={entryItem.id} value={entryItem.id}>
+                    {getEpicId(entryItem.epicSequence)} &mdash; {entryItem.sme?.name || 'Unknown SME'} ({entryItem.trade || 'General'})
+                  </option>
+                ))}
+              </select>
+            </div>
           </div>
 
-          {/* 2. Designation */}
-          <div className={styles.smeFieldItem}>
-            <span className={styles.smeFieldLabel}>Designation</span>
-            {sme.designation ? (
-              <span className={styles.smeFieldValue}>{sme.designation}</span>
-            ) : (
-              <span className={styles.missingField}>Missing in SME Record</span>
-            )}
+          <div className={styles.smeInfoBanner}>
+            <div className={styles.smeBannerHeader}>
+              <div style={{ display: 'flex', alignItems: 'center', gap: '10px', flexWrap: 'wrap' }}>
+                <span className={styles.sourceBadge}>
+                  🔒 SOURCE OF TRUTH: ADD NEW SME RECORD (READ-ONLY)
+                </span>
+                <span style={{ fontSize: '12.5px', color: '#475569', fontWeight: 600 }}>
+                  Retrieved automatically from database relationships &mdash; No re-entry required
+                </span>
+              </div>
+              <span className={styles.epicIdPill}>{currentEpicId}</span>
+            </div>
+
+            <div className={styles.smeGrid}>
+              {/* 1. SME Name */}
+              <div className={styles.smeFieldItem}>
+                <span className={styles.smeFieldLabel}>SME Name</span>
+                {sme.name ? (
+                  <span className={styles.smeFieldValue}>{sme.name}</span>
+                ) : (
+                  <span className={styles.missingField}>Missing in SME Record</span>
+                )}
+              </div>
+
+              {/* 2. Designation */}
+              <div className={styles.smeFieldItem}>
+                <span className={styles.smeFieldLabel}>Designation</span>
+                {sme.designation ? (
+                  <span className={styles.smeFieldValue}>{sme.designation}</span>
+                ) : (
+                  <span className={styles.missingField}>Missing in SME Record</span>
+                )}
+              </div>
+
+              {/* 3. Institute / Organization */}
+              <div className={styles.smeFieldItem}>
+                <span className={styles.smeFieldLabel}>Institute / Organization</span>
+                {sme.institute ? (
+                  <span className={styles.smeFieldValue}>{sme.institute}</span>
+                ) : (
+                  <span className={styles.missingField}>Missing in SME Record</span>
+                )}
+              </div>
+
+              {/* 4. Location (City, State) */}
+              <div className={styles.smeFieldItem}>
+                <span className={styles.smeFieldLabel}>Location (City, State)</span>
+                {sme.location ? (
+                  <span className={styles.smeFieldValue}>{sme.location}</span>
+                ) : (
+                  <span className={styles.missingField}>Missing in SME Record</span>
+                )}
+              </div>
+
+              {/* 5. Full Address */}
+              <div className={styles.smeFieldItem}>
+                <span className={styles.smeFieldLabel}>Full Address</span>
+                {sme.address ? (
+                  <span className={styles.smeFieldValue}>{sme.address}</span>
+                ) : (
+                  <span className={styles.missingField}>Missing in SME Record</span>
+                )}
+              </div>
+
+              {/* 6. Trade */}
+              <div className={styles.smeFieldItem}>
+                <span className={styles.smeFieldLabel}>Assigned Trade(s)</span>
+                {selectedEntry.trade ? (
+                  <span className={styles.smeFieldValue}>{selectedEntry.trade}</span>
+                ) : (
+                  <span className={styles.missingField}>Missing in SME Record</span>
+                )}
+              </div>
+            </div>
           </div>
 
-          {/* 3. Institute / Organization */}
-          <div className={styles.smeFieldItem}>
-            <span className={styles.smeFieldLabel}>Institute / Organization</span>
-            {sme.institute ? (
-              <span className={styles.smeFieldValue}>{sme.institute}</span>
-            ) : (
-              <span className={styles.missingField}>Missing in SME Record</span>
-            )}
+          {/* 3. Stage Navigation Tabs */}
+          <div className={styles.stageTabs}>
+            <button
+              type="button"
+              onClick={() => setActiveStage('STAGE_A')}
+              className={`${styles.stageTabBtn} ${activeStage === 'STAGE_A' ? styles.stageTabBtnActive : ''}`}
+            >
+              <span>📄 STAGE A: Approval Letter</span>
+              {hasSavedDocA ? (
+                <span className={styles.tabStatusBadgeSaved}>✓ Saved</span>
+              ) : (
+                <span className={styles.tabStatusBadgeUnsaved}>Draft / Editing</span>
+              )}
+            </button>
+
+            <button
+              type="button"
+              onClick={() => setActiveStage('STAGE_B')}
+              className={`${styles.stageTabBtn} ${activeStage === 'STAGE_B' ? styles.stageTabBtnActive : ''}`}
+            >
+              <span>📜 STAGE B: Work Completion</span>
+              {hasSavedDocB ? (
+                <span className={styles.tabStatusBadgeSaved}>✓ Saved</span>
+              ) : (
+                <span className={styles.tabStatusBadgeUnsaved}>Draft / Editing</span>
+              )}
+            </button>
+
+            <button
+              type="button"
+              onClick={() => setActiveStage('STAGE_C')}
+              className={`${styles.stageTabBtn} ${activeStage === 'STAGE_C' ? styles.stageTabBtnActive : ''}`}
+            >
+              <span>💰 STAGE C: SME Remuneration</span>
+              {hasSavedDocC ? (
+                <span className={styles.tabStatusBadgeSaved}>✓ Saved</span>
+              ) : (
+                <span className={styles.tabStatusBadgeUnsaved}>Draft / Editing</span>
+              )}
+            </button>
           </div>
-
-          {/* 4. Location (City, State) */}
-          <div className={styles.smeFieldItem}>
-            <span className={styles.smeFieldLabel}>Location (City, State)</span>
-            {sme.location ? (
-              <span className={styles.smeFieldValue}>{sme.location}</span>
-            ) : (
-              <span className={styles.missingField}>Missing in SME Record</span>
-            )}
-          </div>
-
-          {/* 5. Full Address */}
-          <div className={styles.smeFieldItem}>
-            <span className={styles.smeFieldLabel}>Full Address</span>
-            {sme.address ? (
-              <span className={styles.smeFieldValue}>{sme.address}</span>
-            ) : (
-              <span className={styles.missingField}>Missing in SME Record</span>
-            )}
-          </div>
-
-          {/* 6. Trade */}
-          <div className={styles.smeFieldItem}>
-            <span className={styles.smeFieldLabel}>Assigned Trade(s)</span>
-            {selectedEntry.trade ? (
-              <span className={styles.smeFieldValue}>{selectedEntry.trade}</span>
-            ) : (
-              <span className={styles.missingField}>Missing in SME Record</span>
-            )}
-          </div>
-        </div>
-      </div>
-
-      {/* 3. Stage Navigation Tabs */}
-      <div className={styles.stageTabs}>
-        <button
-          type="button"
-          onClick={() => setActiveStage('STAGE_A')}
-          className={`${styles.stageTabBtn} ${activeStage === 'STAGE_A' ? styles.stageTabBtnActive : ''}`}
-        >
-          <span>📄 STAGE A: Approval Letter</span>
-          {hasSavedDocA ? (
-            <span className={styles.tabStatusBadgeSaved}>✓ Saved</span>
-          ) : (
-            <span className={styles.tabStatusBadgeUnsaved}>Draft / Editing</span>
-          )}
-        </button>
-
-        <button
-          type="button"
-          onClick={() => setActiveStage('STAGE_B')}
-          className={`${styles.stageTabBtn} ${activeStage === 'STAGE_B' ? styles.stageTabBtnActive : ''}`}
-        >
-          <span>📜 STAGE B: Work Completion</span>
-          {hasSavedDocB ? (
-            <span className={styles.tabStatusBadgeSaved}>✓ Saved</span>
-          ) : (
-            <span className={styles.tabStatusBadgeUnsaved}>Draft / Editing</span>
-          )}
-        </button>
-
-        <button
-          type="button"
-          onClick={() => setActiveStage('STAGE_C')}
-          className={`${styles.stageTabBtn} ${activeStage === 'STAGE_C' ? styles.stageTabBtnActive : ''}`}
-        >
-          <span>💰 STAGE C: SME Remuneration</span>
-          {hasSavedDocC ? (
-            <span className={styles.tabStatusBadgeSaved}>✓ Saved</span>
-          ) : (
-            <span className={styles.tabStatusBadgeUnsaved}>Draft / Editing</span>
-          )}
-        </button>
-      </div>
+        </>
+      )}
 
       {/* ========================================================
           STAGE A: APPROVAL LETTER WORKSPACE
           ======================================================== */}
       {activeStage === 'STAGE_A' && (
         <div className={styles.stageGrid}>
-          {/* Left: Stage Parameters Form */}
+          {/* Left: Stage Parameters Form (or Viewer In-Memory Temporary Mode) */}
           <div className={styles.parametersPanel}>
-            <div className={styles.panelHeader}>
-              <div>
-                <h3 className={styles.panelTitle}>Stage A &mdash; Approval Letter Parameters</h3>
-                <div style={{ fontSize: '12px', color: '#64748b', marginTop: '2px' }}>
-                  {hasSavedDocA && !isEditingA ? (
-                    <span style={{ color: '#16a34a', fontWeight: 700 }}>
-                      ✅ Parameters Saved in Database {docALastSavedAt ? `(${new Date(docALastSavedAt).toLocaleDateString()})` : ''}
-                    </span>
-                  ) : (
-                    <span style={{ color: '#d97706', fontWeight: 700 }}>
-                      ✏️ Editing Parameters &mdash; Click Save to Persist
-                    </span>
-                  )}
-                </div>
-              </div>
-
-              <div className={styles.stageActionBar}>
-                {hasSavedDocA && !isEditingA ? (
-                  <button
-                    type="button"
-                    className={styles.btnSecondary}
-                    onClick={() => setIsEditingA(true)}
-                    disabled={isReadOnly}
-                  >
-                    ✏️ Edit Parameters
-                  </button>
-                ) : (
-                  <button
-                    type="button"
-                    className={styles.btnSuccess}
-                    onClick={handleSaveStageA}
-                    disabled={isSavingA || isReadOnly}
-                  >
-                    {isSavingA ? 'Saving...' : '💾 Save Parameters'}
-                  </button>
-                )}
-              </div>
-            </div>
-
-            {/* Letter Reference Details */}
-            <div className={styles.formSectionTitle}>Letter & Reference Details</div>
-            <div style={{ display: 'grid', gridTemplateColumns: '1.3fr 0.6fr 0.7fr', gap: '10px' }}>
-              <div className={styles.fieldGroup}>
-                <label>Reference Prefix</label>
-                <input
-                  type="text"
-                  className={styles.inputField}
-                  disabled={!isEditingA && hasSavedDocA}
-                  value={stageAParams.refNoPrefix}
-                  onChange={e => setStageAParams({ ...stageAParams, refNoPrefix: e.target.value })}
-                />
-              </div>
-              <div className={styles.fieldGroup}>
-                <label>Year</label>
-                <input
-                  type="text"
-                  className={styles.inputField}
-                  disabled={!isEditingA && hasSavedDocA}
-                  value={stageAParams.year}
-                  onChange={e => setStageAParams({ ...stageAParams, year: e.target.value })}
-                />
-              </div>
-              <div className={styles.fieldGroup}>
-                <label>Ref. Suffix (Optional)</label>
-                <input
-                  type="text"
-                  className={styles.inputField}
-                  disabled={!isEditingA && hasSavedDocA}
-                  placeholder="Optional"
-                  value={stageAParams.refNoSuffix ?? ''}
-                  onChange={e => setStageAParams({ ...stageAParams, refNoSuffix: e.target.value })}
-                />
-              </div>
-            </div>
-
-            <div className={styles.fieldGroup}>
-              <label>Letter Date</label>
-              <input
-                type="date"
-                className={styles.inputField}
-                disabled={!isEditingA && hasSavedDocA}
-                value={stageAParams.letterDate}
-                onChange={e => setStageAParams({ ...stageAParams, letterDate: e.target.value })}
-              />
-            </div>
-
-            {/* Recipient Details */}
-            <div className={styles.formSectionTitle}>Recipient &amp; SME Details</div>
-            <div style={{ display: 'grid', gridTemplateColumns: '1fr 0.8fr', gap: '10px' }}>
-              <div className={styles.fieldGroup}>
-                <label>Recipient Designation</label>
-                <input
-                  type="text"
-                  className={styles.inputField}
-                  disabled={!isEditingA && hasSavedDocA}
-                  value={stageAParams.recipientDesignation}
-                  onChange={e => setStageAParams({ ...stageAParams, recipientDesignation: e.target.value })}
-                />
-              </div>
-              <div className={styles.fieldGroup}>
-                <label>SME Salutation</label>
-                <select
-                  className={styles.inputField}
-                  disabled={!isEditingA && hasSavedDocA}
-                  value={stageAParams.salutation ?? 'Shri.'}
-                  onChange={e => setStageAParams({ ...stageAParams, salutation: e.target.value })}
-                >
-                  <option value="Shri.">Shri.</option>
-                  <option value="Smt.">Smt.</option>
-                  <option value="Dr.">Dr.</option>
-                  <option value="Mr.">Mr.</option>
-                  <option value="Mrs.">Mrs.</option>
-                  <option value="Ms.">Ms.</option>
-                  <option value="Prof.">Prof.</option>
-                  <option value="">None / Keep Existing</option>
-                </select>
-              </div>
-            </div>
-            <div className={styles.fieldGroup}>
-              <label>Recipient Institution</label>
-              <input
-                type="text"
-                className={styles.inputField}
-                disabled={!isEditingA && hasSavedDocA}
-                value={stageAParams.recipientInst}
-                onChange={e => setStageAParams({ ...stageAParams, recipientInst: e.target.value })}
-              />
-            </div>
-            <div className={styles.fieldGroup}>
-              <label>Recipient Location / Address</label>
-              <input
-                type="text"
-                className={styles.inputField}
-                disabled={!isEditingA && hasSavedDocA}
-                value={stageAParams.recipientLoc}
-                onChange={e => setStageAParams({ ...stageAParams, recipientLoc: e.target.value })}
-              />
-            </div>
-            <div className={styles.fieldGroup}>
-              <label htmlFor="stageA-trade-override">Trade Name</label>
-              <input
-                id="stageA-trade-override"
-                type="text"
-                className={styles.inputField}
-                disabled={!isEditingA && hasSavedDocA}
-                placeholder="Enter Trade Name"
-                value={stageAParams.tradeOverride ?? selectedEntry.trade ?? ''}
-                onChange={e => setStageAParams({ ...stageAParams, tradeOverride: e.target.value })}
-              />
-            </div>
-            <div className={styles.fieldGroup}>
-              <label>Additional SMEs (Optional, one per line)</label>
-              <textarea
-                className={styles.textareaField}
-                style={{ minHeight: '54px' }}
-                disabled={!isEditingA && hasSavedDocA}
-                placeholder="Leave blank for primary SME only"
-                value={stageAParams.additionalSmes ?? ''}
-                onChange={e => setStageAParams({ ...stageAParams, additionalSmes: e.target.value })}
-              />
-            </div>
-
-            {/* Schedule & Extension */}
-            <div className={styles.formSectionTitle}>Deputation Schedule & Signatory</div>
-            <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '10px' }}>
-              <div className={styles.fieldGroup}>
-                <label>Shoot Duration</label>
-                <input
-                  type="text"
-                  className={styles.inputField}
-                  disabled={!isEditingA && hasSavedDocA}
-                  value={stageAParams.duration}
-                  onChange={e => setStageAParams({ ...stageAParams, duration: e.target.value })}
-                />
-              </div>
-              <div className={styles.fieldGroup}>
-                <label>Start Date</label>
-                <input
-                  type="date"
-                  className={styles.inputField}
-                  disabled={!isEditingA && hasSavedDocA}
-                  value={stageAParams.startDate}
-                  onChange={e => setStageAParams({ ...stageAParams, startDate: e.target.value })}
-                />
-              </div>
-            </div>
-            <div className={styles.fieldGroup}>
-              <label>Shooting Location</label>
-              <input
-                type="text"
-                className={styles.inputField}
-                disabled={!isEditingA && hasSavedDocA}
-                value={stageAParams.shootingLocation ?? 'NIMI, Chennai'}
-                onChange={e => setStageAParams({ ...stageAParams, shootingLocation: e.target.value })}
-              />
-            </div>
-
-            <div className={styles.fieldGroup}>
-              <label>Is Deputation Extension?</label>
-              <select
-                className={styles.inputField}
-                disabled={!isEditingA && hasSavedDocA}
-                value={stageAParams.isExtension ? 'yes' : 'no'}
-                onChange={e => setStageAParams({ ...stageAParams, isExtension: e.target.value === 'yes' })}
+            {isViewer && !isTempApprovalMode && (
+              <div
+                style={{
+                  marginBottom: '14px',
+                  padding: '12px',
+                  borderRadius: '8px',
+                  border: '1px solid #bfdbfe',
+                  background: '#eff6ff',
+                  display: 'flex',
+                  flexDirection: 'column',
+                  gap: '8px',
+                }}
               >
-                <option value="no">No &mdash; Initial Approval Order</option>
-                <option value="yes">Yes &mdash; Deputation Period Extended</option>
-              </select>
-            </div>
-
-            {stageAParams.isExtension && (
-              <div style={{ background: '#f8fafc', padding: '10px', borderRadius: '6px', border: '1px solid #e2e8f0', display: 'flex', flexDirection: 'column', gap: '10px' }}>
-                <div className={styles.fieldGroup}>
-                  <label>Reason for Extension</label>
-                  <input
-                    type="text"
-                    className={styles.inputField}
-                    disabled={!isEditingA && hasSavedDocA}
-                    value={stageAParams.reasonForExtension}
-                    onChange={e => setStageAParams({ ...stageAParams, reasonForExtension: e.target.value })}
-                  />
+                <div style={{ fontSize: '12px', fontWeight: 700, color: '#1e3a8a' }}>
+                  Viewer Ad-Hoc Approval Letter
                 </div>
-                <div className={styles.fieldGroup}>
-                  <label>Extended Until (DD.MM.YYYY)</label>
-                  <input
-                    type="text"
-                    className={styles.inputField}
-                    disabled={!isEditingA && hasSavedDocA}
-                    placeholder="26.09.2026"
-                    value={stageAParams.extensionDate}
-                    onChange={e => setStageAParams({ ...stageAParams, extensionDate: e.target.value })}
-                  />
-                </div>
+                <button
+                  type="button"
+                  className={styles.btnPrimary}
+                  onClick={() => setIsTempApprovalMode(true)}
+                >
+                  + Generate Temporary Approval Letter
+                </button>
               </div>
             )}
 
-            <div className={styles.fieldGroup}>
-              <label>Signatory Authority</label>
-              <select
-                className={styles.inputField}
-                disabled={!isEditingA && hasSavedDocA}
-                value={stageAParams.signatory}
-                onChange={e => setStageAParams({ ...stageAParams, signatory: e.target.value })}
-              >
-                <option value="Joint Director">Joint Director</option>
-                <option value="Joint Director / HOO">Joint Director / HOO</option>
-                <option value="Executive Director">Executive Director</option>
-              </select>
-            </div>
+            {isViewer && isTempApprovalMode ? (
+              <>
+                <div className={styles.panelHeader}>
+                  <div>
+                    <h3 className={styles.panelTitle}>Temporary Approval Letter</h3>
+                    <div
+                      data-testid="viewer-temp-mode-banner"
+                      style={{
+                        fontSize: '11.5px',
+                        color: '#1e40af',
+                        fontWeight: 700,
+                        marginTop: '3px',
+                      }}
+                    >
+                      In-Memory Only &mdash; Not Saved to Database or Storage
+                    </div>
+                  </div>
+                </div>
+
+                <div className={styles.formSectionTitle}>Letter &amp; Reference Details</div>
+                <div className={styles.fieldGroup}>
+                  <label htmlFor="temp-stageA-refno">Reference Number</label>
+                  <input
+                    id="temp-stageA-refno"
+                    type="text"
+                    className={styles.inputField}
+                    value={tempApprovalForm.referenceNumber}
+                    onChange={(e) =>
+                      setTempApprovalForm({ ...tempApprovalForm, referenceNumber: e.target.value })
+                    }
+                  />
+                </div>
+                <div className={styles.fieldGroup}>
+                  <label htmlFor="temp-stageA-letter-date">Letter Date</label>
+                  <input
+                    id="temp-stageA-letter-date"
+                    type="date"
+                    className={styles.inputField}
+                    value={tempApprovalForm.letterDate}
+                    onChange={(e) =>
+                      setTempApprovalForm({ ...tempApprovalForm, letterDate: e.target.value })
+                    }
+                  />
+                </div>
+
+                <div className={styles.formSectionTitle}>Recipient Details</div>
+                <div className={styles.fieldGroup}>
+                  <label htmlFor="temp-stageA-recipient-designation">Recipient Designation</label>
+                  <input
+                    id="temp-stageA-recipient-designation"
+                    type="text"
+                    className={styles.inputField}
+                    value={tempApprovalForm.recipientDesignation}
+                    onChange={(e) =>
+                      setTempApprovalForm({ ...tempApprovalForm, recipientDesignation: e.target.value })
+                    }
+                  />
+                </div>
+                <div className={styles.fieldGroup}>
+                  <label htmlFor="temp-stageA-institution-name">Institution Name</label>
+                  <input
+                    id="temp-stageA-institution-name"
+                    type="text"
+                    className={styles.inputField}
+                    placeholder="Enter Institution Name"
+                    value={tempApprovalForm.institutionName}
+                    onChange={(e) =>
+                      setTempApprovalForm({ ...tempApprovalForm, institutionName: e.target.value })
+                    }
+                  />
+                </div>
+                <div className={styles.fieldGroup}>
+                  <label htmlFor="temp-stageA-institution-address">Institution Address</label>
+                  <input
+                    id="temp-stageA-institution-address"
+                    type="text"
+                    className={styles.inputField}
+                    placeholder="Enter Institution Address"
+                    value={tempApprovalForm.institutionAddress}
+                    onChange={(e) =>
+                      setTempApprovalForm({ ...tempApprovalForm, institutionAddress: e.target.value })
+                    }
+                  />
+                </div>
+
+                <div className={styles.formSectionTitle} style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+                  <span>Subject Matter Expert(s)</span>
+                  <button
+                    type="button"
+                    className={styles.btnSecondary}
+                    style={{ padding: '4px 10px', fontSize: '11.5px' }}
+                    onClick={handleAddTempSme}
+                  >
+                    + Add SME
+                  </button>
+                </div>
+
+                {tempApprovalForm.smes.map((row, rowIdx) => (
+                  <div
+                    key={row.id}
+                    data-testid={`temp-sme-row-${rowIdx}`}
+                    style={{
+                      padding: '10px',
+                      borderRadius: '6px',
+                      border: '1px solid #e2e8f0',
+                      background: '#f8fafc',
+                      marginBottom: '8px',
+                      display: 'flex',
+                      flexDirection: 'column',
+                      gap: '8px',
+                    }}
+                  >
+                    <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+                      <span style={{ fontSize: '11.5px', fontWeight: 700, color: '#475569' }}>
+                        SME #{rowIdx + 1}
+                      </span>
+                      {tempApprovalForm.smes.length > 1 && (
+                        <button
+                          type="button"
+                          aria-label={`Remove SME ${rowIdx + 1}`}
+                          onClick={() => handleRemoveTempSme(row.id)}
+                          style={{
+                            border: 'none',
+                            background: 'transparent',
+                            color: '#dc2626',
+                            fontSize: '11.5px',
+                            fontWeight: 700,
+                            cursor: 'pointer',
+                          }}
+                        >
+                          Remove
+                        </button>
+                      )}
+                    </div>
+                    <div style={{ display: 'grid', gridTemplateColumns: '0.45fr 1fr', gap: '8px' }}>
+                      <select
+                        aria-label={`SME ${rowIdx + 1} Salutation`}
+                        className={styles.inputField}
+                        value={row.salutation}
+                        onChange={(e) => handleTempSmeChange(row.id, 'salutation', e.target.value)}
+                      >
+                        <option value="Shri.">Shri.</option>
+                        <option value="Smt.">Smt.</option>
+                        <option value="Ms.">Ms.</option>
+                        <option value="Dr.">Dr.</option>
+                        <option value="Other">Other</option>
+                      </select>
+                      <input
+                        aria-label={`SME ${rowIdx + 1} Full Name`}
+                        type="text"
+                        className={styles.inputField}
+                        placeholder="Full Name"
+                        value={row.fullName}
+                        onChange={(e) => handleTempSmeChange(row.id, 'fullName', e.target.value)}
+                      />
+                    </div>
+                    {row.salutation === 'Other' && (
+                      <input
+                        aria-label={`SME ${rowIdx + 1} Custom Salutation`}
+                        type="text"
+                        className={styles.inputField}
+                        placeholder="Custom salutation (e.g. Prof.)"
+                        value={row.customSalutation}
+                        onChange={(e) => handleTempSmeChange(row.id, 'customSalutation', e.target.value)}
+                      />
+                    )}
+                  </div>
+                ))}
+
+                <div className={styles.formSectionTitle}>Trade, Schedule &amp; Signatory</div>
+                <div className={styles.fieldGroup}>
+                  <label htmlFor="temp-stageA-trade-name">Trade Name</label>
+                  <input
+                    id="temp-stageA-trade-name"
+                    type="text"
+                    className={styles.inputField}
+                    placeholder="Enter Trade Name"
+                    value={tempApprovalForm.tradeName}
+                    onChange={(e) =>
+                      setTempApprovalForm({ ...tempApprovalForm, tradeName: e.target.value })
+                    }
+                  />
+                </div>
+                <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '10px' }}>
+                  <div className={styles.fieldGroup}>
+                    <label htmlFor="temp-stageA-start-date">Shooting Start Date</label>
+                    <input
+                      id="temp-stageA-start-date"
+                      type="date"
+                      className={styles.inputField}
+                      value={tempApprovalForm.shootingStartDate}
+                      onChange={(e) =>
+                        setTempApprovalForm({ ...tempApprovalForm, shootingStartDate: e.target.value })
+                      }
+                    />
+                  </div>
+                  <div className={styles.fieldGroup}>
+                    <label htmlFor="temp-stageA-duration">Shooting Duration</label>
+                    <input
+                      id="temp-stageA-duration"
+                      type="text"
+                      className={styles.inputField}
+                      value={tempApprovalForm.shootingDuration}
+                      onChange={(e) =>
+                        setTempApprovalForm({ ...tempApprovalForm, shootingDuration: e.target.value })
+                      }
+                    />
+                  </div>
+                </div>
+                <div className={styles.fieldGroup}>
+                  <label htmlFor="temp-stageA-location">Shooting Location</label>
+                  <input
+                    id="temp-stageA-location"
+                    type="text"
+                    className={styles.inputField}
+                    value={tempApprovalForm.shootingLocation}
+                    onChange={(e) =>
+                      setTempApprovalForm({ ...tempApprovalForm, shootingLocation: e.target.value })
+                    }
+                  />
+                </div>
+                <div className={styles.fieldGroup}>
+                  <label htmlFor="temp-stageA-signatory">Signatory Designation</label>
+                  <input
+                    id="temp-stageA-signatory"
+                    type="text"
+                    list="temp-stageA-signatory-list"
+                    className={styles.inputField}
+                    value={tempApprovalForm.signatoryDesignation}
+                    onChange={(e) =>
+                      setTempApprovalForm({ ...tempApprovalForm, signatoryDesignation: e.target.value })
+                    }
+                  />
+                  <datalist id="temp-stageA-signatory-list">
+                    <option value="Joint Director" />
+                    <option value="Joint Director / HOO" />
+                    <option value="Executive Director" />
+                  </datalist>
+                </div>
+
+                <div style={{ display: 'flex', flexWrap: 'wrap', gap: '8px', marginTop: '10px' }}>
+                  <button
+                    type="button"
+                    className={styles.btnPrimary}
+                    onClick={handlePreviewTempApprovalLetter}
+                  >
+                    Preview Approval Letter
+                  </button>
+                  <button
+                    type="button"
+                    className={styles.btnSecondary}
+                    onClick={handleClearTempForm}
+                  >
+                    Clear Form
+                  </button>
+                  <button
+                    type="button"
+                    className={styles.btnSecondary}
+                    onClick={handleCancelTempMode}
+                  >
+                    Cancel
+                  </button>
+                </div>
+              </>
+            ) : (
+              <>
+                <div className={styles.panelHeader}>
+                  <div>
+                    <h3 className={styles.panelTitle}>Stage A &mdash; Approval Letter Parameters</h3>
+                    <div style={{ fontSize: '12px', color: '#64748b', marginTop: '2px' }}>
+                      {hasSavedDocA && !isEditingA ? (
+                        <span style={{ color: '#16a34a', fontWeight: 700 }}>
+                          ✅ Parameters Saved in Database {docALastSavedAt ? `(${new Date(docALastSavedAt).toLocaleDateString()})` : ''}
+                        </span>
+                      ) : (
+                        <span style={{ color: '#d97706', fontWeight: 700 }}>
+                          ✏️ Editing Parameters &mdash; Click Save to Persist
+                        </span>
+                      )}
+                    </div>
+                  </div>
+
+                  <div className={styles.stageActionBar}>
+                    {hasSavedDocA && !isEditingA ? (
+                      <button
+                        type="button"
+                        className={styles.btnSecondary}
+                        onClick={() => setIsEditingA(true)}
+                        disabled={isReadOnly}
+                      >
+                        ✏️ Edit Parameters
+                      </button>
+                    ) : (
+                      <button
+                        type="button"
+                        className={styles.btnSuccess}
+                        onClick={handleSaveStageA}
+                        disabled={isSavingA || isReadOnly}
+                      >
+                        {isSavingA ? 'Saving...' : '💾 Save Parameters'}
+                      </button>
+                    )}
+                  </div>
+                </div>
+
+                {/* Letter Reference Details */}
+                <div className={styles.formSectionTitle}>Letter & Reference Details</div>
+                <div style={{ display: 'grid', gridTemplateColumns: '1.3fr 0.6fr 0.7fr', gap: '10px' }}>
+                  <div className={styles.fieldGroup}>
+                    <label>Reference Prefix</label>
+                    <input
+                      type="text"
+                      className={styles.inputField}
+                      disabled={!isEditingA && hasSavedDocA}
+                      value={stageAParams.refNoPrefix}
+                      onChange={e => setStageAParams({ ...stageAParams, refNoPrefix: e.target.value })}
+                    />
+                  </div>
+                  <div className={styles.fieldGroup}>
+                    <label>Year</label>
+                    <input
+                      type="text"
+                      className={styles.inputField}
+                      disabled={!isEditingA && hasSavedDocA}
+                      value={stageAParams.year}
+                      onChange={e => setStageAParams({ ...stageAParams, year: e.target.value })}
+                    />
+                  </div>
+                  <div className={styles.fieldGroup}>
+                    <label>Ref. Suffix (Optional)</label>
+                    <input
+                      type="text"
+                      className={styles.inputField}
+                      disabled={!isEditingA && hasSavedDocA}
+                      placeholder="Optional"
+                      value={stageAParams.refNoSuffix ?? ''}
+                      onChange={e => setStageAParams({ ...stageAParams, refNoSuffix: e.target.value })}
+                    />
+                  </div>
+                </div>
+
+                <div className={styles.fieldGroup}>
+                  <label>Letter Date</label>
+                  <input
+                    type="date"
+                    className={styles.inputField}
+                    disabled={!isEditingA && hasSavedDocA}
+                    value={stageAParams.letterDate}
+                    onChange={e => setStageAParams({ ...stageAParams, letterDate: e.target.value })}
+                  />
+                </div>
+
+                {/* Recipient Details */}
+                <div className={styles.formSectionTitle}>Recipient &amp; SME Details</div>
+                <div style={{ display: 'grid', gridTemplateColumns: '1fr 0.8fr', gap: '10px' }}>
+                  <div className={styles.fieldGroup}>
+                    <label>Recipient Designation</label>
+                    <input
+                      type="text"
+                      className={styles.inputField}
+                      disabled={!isEditingA && hasSavedDocA}
+                      value={stageAParams.recipientDesignation}
+                      onChange={e => setStageAParams({ ...stageAParams, recipientDesignation: e.target.value })}
+                    />
+                  </div>
+                  <div className={styles.fieldGroup}>
+                    <label>SME Salutation</label>
+                    <select
+                      className={styles.inputField}
+                      disabled={!isEditingA && hasSavedDocA}
+                      value={stageAParams.salutation ?? 'Shri.'}
+                      onChange={e => setStageAParams({ ...stageAParams, salutation: e.target.value })}
+                    >
+                      <option value="Shri.">Shri.</option>
+                      <option value="Smt.">Smt.</option>
+                      <option value="Dr.">Dr.</option>
+                      <option value="Mr.">Mr.</option>
+                      <option value="Mrs.">Mrs.</option>
+                      <option value="Ms.">Ms.</option>
+                      <option value="Prof.">Prof.</option>
+                      <option value="">None / Keep Existing</option>
+                    </select>
+                  </div>
+                </div>
+                <div className={styles.fieldGroup}>
+                  <label>Recipient Institution</label>
+                  <input
+                    type="text"
+                    className={styles.inputField}
+                    disabled={!isEditingA && hasSavedDocA}
+                    value={stageAParams.recipientInst}
+                    onChange={e => setStageAParams({ ...stageAParams, recipientInst: e.target.value })}
+                  />
+                </div>
+                <div className={styles.fieldGroup}>
+                  <label>Recipient Location / Address</label>
+                  <input
+                    type="text"
+                    className={styles.inputField}
+                    disabled={!isEditingA && hasSavedDocA}
+                    value={stageAParams.recipientLoc}
+                    onChange={e => setStageAParams({ ...stageAParams, recipientLoc: e.target.value })}
+                  />
+                </div>
+                <div className={styles.fieldGroup}>
+                  <label htmlFor="stageA-trade-override">Trade Name</label>
+                  <input
+                    id="stageA-trade-override"
+                    type="text"
+                    className={styles.inputField}
+                    disabled={!isEditingA && hasSavedDocA}
+                    placeholder="Enter Trade Name"
+                    value={stageAParams.tradeOverride ?? selectedEntry?.trade ?? ''}
+                    onChange={e => setStageAParams({ ...stageAParams, tradeOverride: e.target.value })}
+                  />
+                </div>
+                <div className={styles.fieldGroup}>
+                  <label>Additional SMEs (Optional, one per line)</label>
+                  <textarea
+                    className={styles.textareaField}
+                    style={{ minHeight: '54px' }}
+                    disabled={!isEditingA && hasSavedDocA}
+                    placeholder="Leave blank for primary SME only"
+                    value={stageAParams.additionalSmes ?? ''}
+                    onChange={e => setStageAParams({ ...stageAParams, additionalSmes: e.target.value })}
+                  />
+                </div>
+
+                {/* Schedule & Extension */}
+                <div className={styles.formSectionTitle}>Deputation Schedule & Signatory</div>
+                <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '10px' }}>
+                  <div className={styles.fieldGroup}>
+                    <label>Shoot Duration</label>
+                    <input
+                      type="text"
+                      className={styles.inputField}
+                      disabled={!isEditingA && hasSavedDocA}
+                      value={stageAParams.duration}
+                      onChange={e => setStageAParams({ ...stageAParams, duration: e.target.value })}
+                    />
+                  </div>
+                  <div className={styles.fieldGroup}>
+                    <label>Start Date</label>
+                    <input
+                      type="date"
+                      className={styles.inputField}
+                      disabled={!isEditingA && hasSavedDocA}
+                      value={stageAParams.startDate}
+                      onChange={e => setStageAParams({ ...stageAParams, startDate: e.target.value })}
+                    />
+                  </div>
+                </div>
+                <div className={styles.fieldGroup}>
+                  <label>Shooting Location</label>
+                  <input
+                    type="text"
+                    className={styles.inputField}
+                    disabled={!isEditingA && hasSavedDocA}
+                    value={stageAParams.shootingLocation ?? 'NIMI, Chennai'}
+                    onChange={e => setStageAParams({ ...stageAParams, shootingLocation: e.target.value })}
+                  />
+                </div>
+
+                <div className={styles.fieldGroup}>
+                  <label>Is Deputation Extension?</label>
+                  <select
+                    className={styles.inputField}
+                    disabled={!isEditingA && hasSavedDocA}
+                    value={stageAParams.isExtension ? 'yes' : 'no'}
+                    onChange={e => setStageAParams({ ...stageAParams, isExtension: e.target.value === 'yes' })}
+                  >
+                    <option value="no">No &mdash; Initial Approval Order</option>
+                    <option value="yes">Yes &mdash; Deputation Period Extended</option>
+                  </select>
+                </div>
+
+                {stageAParams.isExtension && (
+                  <div style={{ background: '#f8fafc', padding: '10px', borderRadius: '6px', border: '1px solid #e2e8f0', display: 'flex', flexDirection: 'column', gap: '10px' }}>
+                    <div className={styles.fieldGroup}>
+                      <label>Reason for Extension</label>
+                      <input
+                        type="text"
+                        className={styles.inputField}
+                        disabled={!isEditingA && hasSavedDocA}
+                        value={stageAParams.reasonForExtension}
+                        onChange={e => setStageAParams({ ...stageAParams, reasonForExtension: e.target.value })}
+                      />
+                    </div>
+                    <div className={styles.fieldGroup}>
+                      <label>Extended Until (DD.MM.YYYY)</label>
+                      <input
+                        type="text"
+                        className={styles.inputField}
+                        disabled={!isEditingA && hasSavedDocA}
+                        placeholder="26.09.2026"
+                        value={stageAParams.extensionDate}
+                        onChange={e => setStageAParams({ ...stageAParams, extensionDate: e.target.value })}
+                      />
+                    </div>
+                  </div>
+                )}
+
+                <div className={styles.fieldGroup}>
+                  <label>Signatory Authority</label>
+                  <select
+                    className={styles.inputField}
+                    disabled={!isEditingA && hasSavedDocA}
+                    value={stageAParams.signatory}
+                    onChange={e => setStageAParams({ ...stageAParams, signatory: e.target.value })}
+                  >
+                    <option value="Joint Director">Joint Director</option>
+                    <option value="Joint Director / HOO">Joint Director / HOO</option>
+                    <option value="Executive Director">Executive Director</option>
+                  </select>
+                </div>
+              </>
+            )}
           </div>
 
           {/* Right: Live A4 Preview & Downloads */}
           <div className={styles.previewArea}>
             <div className={styles.previewToolbar}>
               <div className={styles.previewTitle}>
-                <span>👁️</span> Approval Letter Preview &mdash; {currentEpicId}
+                <span>👁️</span> {activeStageAContext.previewTitle}
               </div>
               <div className={styles.previewActions}>
                 <button
@@ -1434,7 +1958,7 @@ export default function DeputationClient({
                   onClick={() => generateDOCX(approvalPrintRef, 'Approval_Letter')}
                   disabled={isGenerating}
                 >
-                  📝 Download DOCX
+                  {activeStageAContext.isTemporary ? '📝 Download Word (.docx)' : '📝 Download DOCX'}
                 </button>
               </div>
             </div>
@@ -1463,8 +1987,12 @@ export default function DeputationClient({
               <OfficialHeader />
 
               {(() => {
-                const letter = buildFormattedStageALetter(stageAParams, sme, selectedEntry);
-                const fitTier = STAGE_A_FIT_TIERS[Math.min(Math.max(0, stageAFitTier), STAGE_A_FIT_TIERS.length - 1)];
+                const letter = buildFormattedStageALetter(
+                  activeStageAContext.params,
+                  activeStageAContext.sme,
+                  activeStageAContext.entry
+                );
+                const fitTier = stageAFitSpec;
                 const refFontSize = `${fitTier.cssRefFontPx}px`;
                 const letterFontSize = `${fitTier.cssFontPx}px`;
                 const letterLineHeight = String(fitTier.lineHeightCss);

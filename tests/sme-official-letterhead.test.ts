@@ -3,6 +3,7 @@
  */
 import fs from 'fs';
 import path from 'path';
+import JSZip from 'jszip';
 import { describe, it, expect } from '@jest/globals';
 import {
   buildFormattedStageALetter,
@@ -18,12 +19,30 @@ import {
   measureStageAPdfFit,
 } from '@/lib/officialLetterheadPdf';
 import {
+  buildStageADocxBuffer,
+  StageADocxAssetPack,
+} from '@/lib/stageADocxExport';
+import {
   buildApprovalLetterWordHtml,
   buildWorkCompletionWordHtml,
   buildRemunerationWordHtml,
   buildWordOfficialHeader,
 } from '@/lib/mhtmlDocxExport';
 import { OFFICIAL_LETTERHEAD_TEXT } from '@/components/OfficialLetterhead';
+
+function loadDocxDiskAssets(): StageADocxAssetPack {
+  const dir = path.join(process.cwd(), 'public', 'letterhead');
+  const readBytes = (name: string) => new Uint8Array(fs.readFileSync(path.join(dir, name)));
+  return {
+    nimiLogo: readBytes('nimi-logo.png'),
+    govEmblem: readBytes('gov-emblem.png'),
+    skillIndiaLogo: readBytes('skill-india-logo.png'),
+    itiLogo: readBytes('iti-logo.png'),
+    dgtLogo: readBytes('dgt-logo.png'),
+    headerTextStrip: readBytes('header-text-bilingual.png'),
+    footerTextStrip: readBytes('footer-text-bilingual.png'),
+  };
+}
 
 function loadDiskAssets(): LetterheadPdfAssetPack {
   const dir = path.join(process.cwd(), 'public', 'letterhead');
@@ -210,6 +229,89 @@ describe('PM e-Vidya Stage A & Stage B Official Letterhead Revision', () => {
     expect(longWord).toContain('Autonomous Electric Propulsion');
     expect(longWord).toMatch(/height:\s*5\dpt/);
   });
+
+  it('TEST 07: Priya regression, continuous binary-search font scaling, custom salutations, and genuine OOXML .docx structure', async () => {
+    const assets = loadDiskAssets();
+    const docxAssets = loadDocxDiskAssets();
+
+    const priyaParams = {
+      ...sampleStageAParams,
+      letterDate: '2026-12-28',
+      recipientDesignation: 'The Principal',
+      recipientInst: 'National Instructional Media Institute (NIMI)',
+      recipientLoc: 'Chennai',
+      salutation: 'Ms.',
+      tradeOverride: 'Digital Pedagogy & Curriculum Standards',
+      duration: '02 weeks',
+      startDate: '2026-12-28',
+      shootingLocation: 'NIMI, Chennai',
+    };
+    const priyaSme = { name: 'Ms. Priya', institute: 'NIMI', location: 'Chennai' };
+    const priyaEntry = { trade: 'Digital Pedagogy & Curriculum Standards', epicSequence: 1 };
+
+    const priyaFit = measureStageAPdfFit(priyaParams, priyaSme, priyaEntry, assets);
+    expect(priyaFit.fits).toBe(true);
+    expect(priyaFit.tier.bodyFontPt).toBeGreaterThanOrEqual(9.5);
+    expect(priyaFit.tier.signatureDropMm).toBeGreaterThanOrEqual(20.8);
+
+    // Concise normal letter with minimal address scales comfortably into 10-11pt range
+    const shortNormalFit = measureStageAPdfFit(sampleStageAParams, sampleSme, sampleEntry, assets);
+    expect(shortNormalFit.fits).toBe(true);
+    expect(shortNormalFit.tier.bodyFontPt).toBeGreaterThanOrEqual(10.0);
+    expect(shortNormalFit.tier.bodyFontPt).toBeGreaterThan(priyaFit.tier.bodyFontPt);
+
+    const priyaPdf = buildStageAPdfDocument(priyaParams, priyaSme, priyaEntry, assets);
+    expect(priyaPdf.getNumberOfPages()).toBe(1);
+
+    // Genuine OOXML .docx check (PK zip, native Header/Footer, A4 size, 7 images, 1080 twips signature space)
+    const docxBuf = await buildStageADocxBuffer(priyaParams, priyaSme, priyaEntry, docxAssets);
+    expect(docxBuf[0]).toBe(0x50); // 'P'
+    expect(docxBuf[1]).toBe(0x4b); // 'K'
+    const zip = await JSZip.loadAsync(docxBuf);
+    const files = Object.keys(zip.files);
+    expect(files.some((f) => /^word\/header\d*\.xml$/.test(f))).toBe(true);
+    expect(files.some((f) => /^word\/footer\d*\.xml$/.test(f))).toBe(true);
+    const mediaFiles = files.filter((f) => /^word\/media\/.+\.png$/i.test(f));
+    expect(mediaFiles).toHaveLength(7);
+
+    const docXml = await zip.file('word/document.xml')!.async('string');
+    expect(docXml).toContain('11906');
+    expect(docXml).toContain('16838');
+    expect(docXml).toContain('w:after="1080"');
+    expect(docXml).toContain('Ms. Priya');
+    expect(docXml).toContain('Digital Pedagogy &amp; Curriculum Standards');
+
+    // Multi-SME monotonic scaling & custom reference/salutation overrides
+    const twoSmeFit = measureStageAPdfFit(
+      {
+        referenceNumberOverride: 'NIMI/MS/T-11022/MM/2026/TEMP-09',
+        letterDate: '2026-12-28',
+        recipientDesignation: 'The Director',
+        recipientInst: 'Apex Vocational Institute',
+        recipientLoc: 'Chennai - 600032',
+        smeListOverride: ['Er. Priya Nair', 'Dr. Muthu Kamatchi', 'Shri. S. Sundar'],
+        tradeOverride: 'Electric Vehicle Service & Battery Engineering',
+        startDate: '2026-12-28',
+        duration: '03 weeks',
+        shootingLocation: 'NIMI, Chennai',
+        signatory: 'Joint Director / HOO',
+      },
+      null,
+      null,
+      assets
+    );
+    expect(twoSmeFit.fits).toBe(true);
+    expect(twoSmeFit.tier.bodyFontPt).toBeLessThanOrEqual(priyaFit.tier.bodyFontPt);
+    expect(twoSmeFit.tier.bodyFontPt).toBeGreaterThanOrEqual(8.0);
+
+    const customModel = buildFormattedStageALetter({
+      referenceNumberOverride: 'NIMI/CUSTOM/2026/42',
+      smeListOverride: ['Er. Kavita Nair', 'Dr. R. Subramanian'],
+      tradeOverride: 'Solar Technician',
+    });
+    expect(customModel.referenceNumber).toBe('NIMI/CUSTOM/2026/42');
+    expect(customModel.smeList).toEqual(['Er. Kavita Nair', 'Dr. R. Subramanian']);
+  }, 20000);
 
   it('TEST 03 & TEST 06: Stage B Work Completion restores ₹ Unicode font (Tinos), supports multi-page topics, and isolates Stage C', () => {
     const assets = loadDiskAssets();

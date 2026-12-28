@@ -7,12 +7,14 @@ export interface StageADataInput {
   refNoPrefix?: string;
   year?: string;
   refNoSuffix?: string;
+  referenceNumberOverride?: string;
   letterDate?: string;
   recipientDesignation?: string;
   recipientInst?: string;
   recipientLoc?: string;
   salutation?: string;
   additionalSmes?: string;
+  smeListOverride?: string[];
   tradeOverride?: string;
   duration?: string;
   startDate?: string;
@@ -105,6 +107,21 @@ export function formatSingleSmeName(rawName?: string | null, preferredSalutation
 }
 
 export function formatStageASmeList(params: StageADataInput, sme?: StageASmeInput | null): string[] {
+  if (Array.isArray(params.smeListOverride) && params.smeListOverride.length > 0) {
+    const seenOverride = new Set<string>();
+    const overrideList: string[] = [];
+    for (const rawItem of params.smeListOverride) {
+      const item = cleanStr(rawItem);
+      if (!item) continue;
+      if (!seenOverride.has(item.toLowerCase())) {
+        seenOverride.add(item.toLowerCase());
+        overrideList.push(item);
+      }
+    }
+    if (overrideList.length > 0) {
+      return overrideList;
+    }
+  }
   const primary = formatSingleSmeName(sme?.name, params.salutation);
   const extraRaw = cleanStr(params.additionalSmes || '');
   if (!extraRaw) {
@@ -134,6 +151,10 @@ export function formatStageASmeList(params: StageADataInput, sme?: StageASmeInpu
 }
 
 export function formatStageAReferenceNumber(params: StageADataInput): string {
+  const override = String(params.referenceNumberOverride || '').replace(/\s+/g, ' ').trim();
+  if (override) {
+    return override;
+  }
   const rawPrefix = cleanStr(params.refNoPrefix) || 'NIMI/MS/T-11022/MM/';
   const prefix = rawPrefix.endsWith('/') ? rawPrefix : `${rawPrefix}/`;
   const year = cleanStr(params.year) || new Date().getFullYear().toString();
@@ -282,228 +303,192 @@ export interface StageAFitTierSpec {
   cssSignatureGapPx: number;
 }
 
+export type StageALayoutSpec = StageAFitTierSpec;
+
+export const STAGE_A_MIN_BODY_FONT_PT = 8.0;
+export const STAGE_A_MAX_BODY_FONT_PT = 10.75;
+
+function lerp(a: number, b: number, t: number): number {
+  return a + (b - a) * t;
+}
+
+function round2(n: number): number {
+  return Math.round(n * 100) / 100;
+}
+
+/**
+ * Computes a continuous Stage A layout specification for a given body font size [8.0..10.75pt]
+ * and optional spacing compaction factor [0..1] (used only at 8.0pt before rejecting overflow).
+ * Region A (Header), Region C (Footer), and the 18-20mm handwritten signature space never shrink.
+ */
+export function computeStageALayoutSpec(bodyFontPt: number, compaction = 0): StageAFitTierSpec {
+  const f = Math.max(STAGE_A_MIN_BODY_FONT_PT, Math.min(STAGE_A_MAX_BODY_FONT_PT, round2(bodyFontPt)));
+  const c = Math.max(0, Math.min(1, compaction));
+  const scaleT = (STAGE_A_MAX_BODY_FONT_PT - f) / (STAGE_A_MAX_BODY_FONT_PT - STAGE_A_MIN_BODY_FONT_PT); // 0 at 10.75pt, 1 at 8.0pt
+
+  const baseLineHeightCss = lerp(1.42, 1.24, scaleT);
+  const lineHeightCss = round2(lerp(baseLineHeightCss, 1.13, c));
+  const ptToMm = 25.4 / 72; // 0.352778 mm/pt
+  const lineHeightMm = round2(f * ptToMm * lineHeightCss);
+
+  const refFontPt = round2(Math.max(8.15, f + (f >= 9.2 ? 0.35 : 0.25) - c * 0.1));
+  const subjFontPt = refFontPt;
+
+  const refGapMm = round2(lerp(lerp(6.8, 4.4, scaleT), 3.1, c));
+  const recipGapMm = round2(lerp(lerp(4.6, 2.7, scaleT), 1.4, c));
+  const subjGapMm = round2(lerp(lerp(3.8, 2.3, scaleT), 1.3, c));
+  const paraGapMm = round2(lerp(lerp(3.6, 1.9, scaleT), 0.9, c));
+  const listIndentMm = round2(lerp(lerp(12.7, 8.8, scaleT), 6.8, c));
+  const listItemGapMm = round2(lerp(lerp(0.6, 0.2, scaleT), 0.0, c));
+  const listAfterGapMm = round2(lerp(lerp(3.5, 1.8, scaleT), 0.9, c));
+  const closingGapMm = round2(lerp(lerp(4.0, 2.2, scaleT), 1.1, c));
+  // Permanently preserve 18-20mm handwritten signature space below Regards
+  const signatureDropMm = 21.2;
+
+  const mmToPt = 72 / 25.4;
+  const wordLineHeight = round2(Math.max(1.06, lineHeightCss - 0.11));
+  const wordParaBottomPt = round2(Math.max(1.2, paraGapMm * mmToPt * 0.65));
+  const wordHeadGapPt = round2(Math.max(1.5, recipGapMm * mmToPt * 0.6));
+  const wordSubjGapPt = round2(Math.max(1.5, subjGapMm * mmToPt * 0.65));
+  const wordListIndentPt = round2(listIndentMm * mmToPt * 0.85);
+  const wordSignatureGapPt = 54; // 54pt = 1080 twips = 19.05mm clear signature gap
+
+  const ptToCssPx = 96 / 72; // 1.3333 px/pt
+  const cssFontPx = round2(f * ptToCssPx);
+  const cssRefFontPx = round2(refFontPt * ptToCssPx);
+  const cssParaMarginPx = round2(paraGapMm * 3.3);
+  const cssHeaderGapPx = round2(recipGapMm * 3.1);
+  const cssListIndentPx = round2(listIndentMm * 3.5);
+  const cssSignatureGapPx = 72; // 72px = 19.05mm clear signature gap
+
+  const tierIdx = f >= 10.0 ? 0 : f >= 9.5 ? 1 : f >= 9.0 ? 3 : f >= 8.5 ? 4 : f > 8.05 ? 5 : 6;
+  return {
+    tier: tierIdx,
+    label: c > 0 ? `compacted-${f.toFixed(2)}pt` : `adaptive-${f.toFixed(2)}pt`,
+    refFontPt,
+    subjFontPt,
+    bodyFontPt: f,
+    lineHeightMm,
+    lineHeightCss,
+    refGapMm,
+    recipGapMm,
+    subjGapMm,
+    paraGapMm,
+    listIndentMm,
+    listItemGapMm,
+    listAfterGapMm,
+    closingGapMm,
+    signatureDropMm,
+    wordLineHeight,
+    wordParaBottomPt,
+    wordHeadGapPt,
+    wordSubjGapPt,
+    wordListIndentPt,
+    wordSignatureGapPt,
+    cssFontPx,
+    cssRefFontPx,
+    cssParaMarginPx,
+    cssHeaderGapPx,
+    cssListIndentPx,
+    cssSignatureGapPx,
+  };
+}
+
+/**
+ * Binary-searches the largest readable body font size in [8.0pt, 10.75pt] whose measured
+ * rendered end Y coordinate stays within maxYMm. Only if 8.0pt uncompressed overflows does
+ * it binary-search paragraph compaction [0..1] at 8.0pt before rejecting overflow.
+ */
+export function runStageABinarySearchFit(
+  measureEndYMm: (spec: StageAFitTierSpec) => number,
+  maxYMm: number
+): {
+  fits: boolean;
+  spec: StageAFitTierSpec;
+  finalYMm: number;
+  overflowMessage?: string;
+} {
+  // 1. Fast path: try maximum comfortable font size (10.75pt)
+  const maxSpec = computeStageALayoutSpec(STAGE_A_MAX_BODY_FONT_PT, 0);
+  const maxEndY = measureEndYMm(maxSpec);
+  if (maxEndY <= maxYMm) {
+    return { fits: true, spec: maxSpec, finalYMm: maxEndY };
+  }
+
+  // 2. Check uncompressed minimum readable font (8.0pt, compaction = 0)
+  const minUncompSpec = computeStageALayoutSpec(STAGE_A_MIN_BODY_FONT_PT, 0);
+  const minUncompEndY = measureEndYMm(minUncompSpec);
+
+  if (minUncompEndY <= maxYMm) {
+    // Binary search bodyFontPt in [8.0, 10.75] (0.05pt steps)
+    let lo = STAGE_A_MIN_BODY_FONT_PT;
+    let hi = STAGE_A_MAX_BODY_FONT_PT;
+    let bestSpec = minUncompSpec;
+    let bestEndY = minUncompEndY;
+
+    for (let iter = 0; iter < 12 && hi - lo > 0.04; iter++) {
+      const mid = Math.floor(((lo + hi) / 2) * 20) / 20;
+      const clampedMid = mid <= lo ? Math.min(hi, round2(lo + 0.05)) : mid;
+      const candidate = computeStageALayoutSpec(clampedMid, 0);
+      const endY = measureEndYMm(candidate);
+      if (endY <= maxYMm) {
+        bestSpec = candidate;
+        bestEndY = endY;
+        lo = candidate.bodyFontPt;
+      } else {
+        hi = candidate.bodyFontPt;
+      }
+    }
+
+    return { fits: true, spec: bestSpec, finalYMm: bestEndY };
+  }
+
+  // 3. Binary search compaction in [0, 1] at minimum readable 8.0pt font
+  const minCompSpec = computeStageALayoutSpec(STAGE_A_MIN_BODY_FONT_PT, 1);
+  const minCompEndY = measureEndYMm(minCompSpec);
+  if (minCompEndY > maxYMm) {
+    return {
+      fits: false,
+      spec: minCompSpec,
+      finalYMm: minCompEndY,
+      overflowMessage: STAGE_A_OVERFLOW_MESSAGE,
+    };
+  }
+
+  let loC = 0;
+  let hiC = 1;
+  let bestSpec = minCompSpec;
+  let bestEndY = minCompEndY;
+  for (let iter = 0; iter < 8; iter++) {
+    const midC = round2((loC + hiC) / 2);
+    const candidate = computeStageALayoutSpec(STAGE_A_MIN_BODY_FONT_PT, midC);
+    const endY = measureEndYMm(candidate);
+    if (endY <= maxYMm) {
+      bestSpec = candidate;
+      bestEndY = endY;
+      hiC = midC;
+    } else {
+      loC = midC;
+    }
+  }
+
+  return { fits: true, spec: bestSpec, finalYMm: bestEndY };
+}
+
 export const STAGE_A_OVERFLOW_MESSAGE =
   'Stage A content exceeds the maximum single-page A4 capacity even at the minimum 8pt font size. Please shorten Additional SMEs, Institution Address, or Trade Name so the Approval Letter fits on one A4 page.';
 
 /**
- * Progressive single-page fitting tiers ordered per release spec:
- * 0: Default reference typography & spacing (used whenever content fits comfortably)
- * 1: Reduce paragraph & section gaps (default font size preserved)
- * 2: Optimise line spacing & numbered-list indentation/spacing (default font size preserved)
- * 3-6: Gradually reduce body font size (9.0pt -> 8.6pt -> 8.2pt -> 8.0pt minimum)
- * Reserved handwritten signature space (~18-20mm) is never collapsed.
+ * Representative fitting tiers backed by computeStageALayoutSpec for legacy consumers & tests.
  */
 export const STAGE_A_FIT_TIERS: readonly StageAFitTierSpec[] = [
-  {
-    tier: 0,
-    label: 'default-9.5pt',
-    refFontPt: 10.0,
-    subjFontPt: 10.0,
-    bodyFontPt: 9.5,
-    lineHeightMm: 4.35,
-    lineHeightCss: 1.4,
-    refGapMm: 7.2,
-    recipGapMm: 4.8,
-    subjGapMm: 4.0,
-    paraGapMm: 3.4,
-    listIndentMm: 12.7,
-    listItemGapMm: 0.6,
-    listAfterGapMm: 3.6,
-    closingGapMm: 4.2,
-    signatureDropMm: 21.5,
-    wordLineHeight: 1.24,
-    wordParaBottomPt: 4.0,
-    wordHeadGapPt: 4.5,
-    wordSubjGapPt: 4.5,
-    wordListIndentPt: 30,
-    wordSignatureGapPt: 52,
-    cssFontPx: 12.6,
-    cssRefFontPx: 13.3,
-    cssParaMarginPx: 11,
-    cssHeaderGapPx: 14,
-    cssListIndentPx: 46,
-    cssSignatureGapPx: 72,
-  },
-  {
-    tier: 1,
-    label: 'compact-gaps-9.5pt',
-    refFontPt: 9.8,
-    subjFontPt: 9.8,
-    bodyFontPt: 9.5,
-    lineHeightMm: 4.2,
-    lineHeightCss: 1.34,
-    refGapMm: 5.6,
-    recipGapMm: 3.6,
-    subjGapMm: 3.0,
-    paraGapMm: 2.5,
-    listIndentMm: 11.5,
-    listItemGapMm: 0.35,
-    listAfterGapMm: 2.7,
-    closingGapMm: 3.0,
-    signatureDropMm: 21.2,
-    wordLineHeight: 1.19,
-    wordParaBottomPt: 3.0,
-    wordHeadGapPt: 3.5,
-    wordSubjGapPt: 3.5,
-    wordListIndentPt: 26,
-    wordSignatureGapPt: 52,
-    cssFontPx: 12.5,
-    cssRefFontPx: 13.0,
-    cssParaMarginPx: 8,
-    cssHeaderGapPx: 10,
-    cssListIndentPx: 40,
-    cssSignatureGapPx: 71,
-  },
-  {
-    tier: 2,
-    label: 'tight-lines-lists-9.5pt',
-    refFontPt: 9.6,
-    subjFontPt: 9.6,
-    bodyFontPt: 9.5,
-    lineHeightMm: 3.95,
-    lineHeightCss: 1.27,
-    refGapMm: 4.8,
-    recipGapMm: 2.8,
-    subjGapMm: 2.4,
-    paraGapMm: 2.0,
-    listIndentMm: 9.0,
-    listItemGapMm: 0.2,
-    listAfterGapMm: 2.0,
-    closingGapMm: 2.2,
-    signatureDropMm: 21.0,
-    wordLineHeight: 1.15,
-    wordParaBottomPt: 2.2,
-    wordHeadGapPt: 2.8,
-    wordSubjGapPt: 2.8,
-    wordListIndentPt: 22,
-    wordSignatureGapPt: 51,
-    cssFontPx: 12.4,
-    cssRefFontPx: 12.8,
-    cssParaMarginPx: 6,
-    cssHeaderGapPx: 8,
-    cssListIndentPx: 32,
-    cssSignatureGapPx: 70,
-  },
-  {
-    tier: 3,
-    label: 'scaled-9.0pt',
-    refFontPt: 9.2,
-    subjFontPt: 9.2,
-    bodyFontPt: 9.0,
-    lineHeightMm: 3.72,
-    lineHeightCss: 1.23,
-    refGapMm: 4.4,
-    recipGapMm: 2.4,
-    subjGapMm: 2.1,
-    paraGapMm: 1.7,
-    listIndentMm: 8.5,
-    listItemGapMm: 0.15,
-    listAfterGapMm: 1.7,
-    closingGapMm: 1.9,
-    signatureDropMm: 21.0,
-    wordLineHeight: 1.16,
-    wordParaBottomPt: 2.5,
-    wordHeadGapPt: 3.0,
-    wordSubjGapPt: 3.0,
-    wordListIndentPt: 20,
-    wordSignatureGapPt: 52,
-    cssFontPx: 12.0,
-    cssRefFontPx: 12.2,
-    cssParaMarginPx: 5,
-    cssHeaderGapPx: 7,
-    cssListIndentPx: 30,
-    cssSignatureGapPx: 70,
-  },
-  {
-    tier: 4,
-    label: 'scaled-8.6pt',
-    refFontPt: 8.8,
-    subjFontPt: 8.8,
-    bodyFontPt: 8.6,
-    lineHeightMm: 3.52,
-    lineHeightCss: 1.2,
-    refGapMm: 4.0,
-    recipGapMm: 2.0,
-    subjGapMm: 1.8,
-    paraGapMm: 1.4,
-    listIndentMm: 8.0,
-    listItemGapMm: 0.1,
-    listAfterGapMm: 1.4,
-    closingGapMm: 1.6,
-    signatureDropMm: 21.0,
-    wordLineHeight: 1.13,
-    wordParaBottomPt: 2.0,
-    wordHeadGapPt: 2.5,
-    wordSubjGapPt: 2.5,
-    wordListIndentPt: 18,
-    wordSignatureGapPt: 52,
-    cssFontPx: 11.4,
-    cssRefFontPx: 11.7,
-    cssParaMarginPx: 4,
-    cssHeaderGapPx: 6,
-    cssListIndentPx: 28,
-    cssSignatureGapPx: 69,
-  },
-  {
-    tier: 5,
-    label: 'scaled-8.2pt',
-    refFontPt: 8.4,
-    subjFontPt: 8.4,
-    bodyFontPt: 8.2,
-    lineHeightMm: 3.35,
-    lineHeightCss: 1.17,
-    refGapMm: 3.6,
-    recipGapMm: 1.8,
-    subjGapMm: 1.6,
-    paraGapMm: 1.2,
-    listIndentMm: 7.5,
-    listItemGapMm: 0.05,
-    listAfterGapMm: 1.2,
-    closingGapMm: 1.4,
-    signatureDropMm: 21.0,
-    wordLineHeight: 1.1,
-    wordParaBottomPt: 1.5,
-    wordHeadGapPt: 2.0,
-    wordSubjGapPt: 2.0,
-    wordListIndentPt: 16,
-    wordSignatureGapPt: 52,
-    cssFontPx: 10.9,
-    cssRefFontPx: 11.2,
-    cssParaMarginPx: 3,
-    cssHeaderGapPx: 5,
-    cssListIndentPx: 26,
-    cssSignatureGapPx: 69,
-  },
-  {
-    tier: 6,
-    label: 'minimum-8.0pt',
-    refFontPt: 8.2,
-    subjFontPt: 8.2,
-    bodyFontPt: 8.0,
-    lineHeightMm: 3.18,
-    lineHeightCss: 1.14,
-    refGapMm: 3.3,
-    recipGapMm: 1.5,
-    subjGapMm: 1.4,
-    paraGapMm: 1.0,
-    listIndentMm: 7.0,
-    listItemGapMm: 0.0,
-    listAfterGapMm: 1.0,
-    closingGapMm: 1.2,
-    signatureDropMm: 20.8,
-    wordLineHeight: 1.07,
-    wordParaBottomPt: 1.0,
-    wordHeadGapPt: 1.5,
-    wordSubjGapPt: 1.5,
-    wordListIndentPt: 15,
-    wordSignatureGapPt: 51,
-    cssFontPx: 10.67,
-    cssRefFontPx: 10.9,
-    cssParaMarginPx: 2.5,
-    cssHeaderGapPx: 4,
-    cssListIndentPx: 24,
-    cssSignatureGapPx: 68,
-  },
+  computeStageALayoutSpec(10.5, 0),
+  computeStageALayoutSpec(9.75, 0),
+  computeStageALayoutSpec(9.5, 0),
+  computeStageALayoutSpec(9.0, 0),
+  computeStageALayoutSpec(8.6, 0),
+  computeStageALayoutSpec(8.2, 0),
+  computeStageALayoutSpec(8.0, 1),
 ] as const;
 
 export class StageAValidationError extends Error {
@@ -515,9 +500,12 @@ export class StageAValidationError extends Error {
 
 function estimateLinesForWidth(text: string, fontPt: number, maxWidthMm: number): number {
   if (!text) return 0;
-  // Conservative Arimo average glyph advance in mm at fontPt
-  const avgCharMm = fontPt * 0.185;
-  const charsPerLine = Math.max(20, Math.floor(maxWidthMm / avgCharMm));
+  // Slightly conservative Arimo/Arial average glyph advance in mm at fontPt
+  const upperCount = (text.match(/[A-Z]/g) || []).length;
+  const upperRatio = text.length > 0 ? upperCount / text.length : 0;
+  const factor = upperRatio > 0.35 ? 0.21 : 0.188;
+  const avgCharMm = fontPt * factor;
+  const charsPerLine = Math.max(18, Math.floor(maxWidthMm / avgCharMm));
   const words = text.trim().split(/\s+/).filter(Boolean);
   let lines = 1;
   let col = 0;
@@ -533,57 +521,59 @@ function estimateLinesForWidth(text: string, fontPt: number, maxWidthMm: number)
   return lines;
 }
 
+export function estimateStageALetterHeightMm(
+  model: FormattedStageALetterModel,
+  tier: StageAFitTierSpec
+): number {
+  const FULL_W_MM = 179.52;
+  const subjText = `${model.subjectPrefix} ${model.subjectRest}`;
+  const proposalText = model.proposalSegments.map((s) => s.text).join('');
+  const schedText = model.scheduleSegments.map((s) => s.text).join('');
+  const supportText = model.supportSegments.map((s) => s.text).join('');
+  const remunText = model.remunerationSegments.map((s) => s.text).join('');
+  const listW = FULL_W_MM - tier.listIndentMm;
+  const headLineMm = round2(tier.refFontPt * (25.4 / 72) * Math.min(1.36, tier.lineHeightCss));
+
+  let h = 0;
+  h += tier.refGapMm;
+  h += model.recipientLines.reduce((acc, ln) => acc + estimateLinesForWidth(ln, tier.refFontPt, FULL_W_MM) * headLineMm, 0);
+  h += tier.recipGapMm;
+  h += estimateLinesForWidth(subjText, tier.subjFontPt, FULL_W_MM) * headLineMm + tier.subjGapMm;
+  h += estimateLinesForWidth(model.introParagraph, tier.bodyFontPt, FULL_W_MM) * tier.lineHeightMm + tier.paraGapMm;
+  h += estimateLinesForWidth(proposalText, tier.bodyFontPt, FULL_W_MM) * tier.lineHeightMm + tier.paraGapMm;
+  model.smeList.forEach((smeName, idx) => {
+    h +=
+      estimateLinesForWidth(`${idx + 1}.  ${smeName}`, tier.bodyFontPt, listW) * tier.lineHeightMm +
+      (idx === model.smeList.length - 1 ? tier.listAfterGapMm : tier.listItemGapMm);
+  });
+  h += estimateLinesForWidth(schedText, tier.bodyFontPt, FULL_W_MM) * tier.lineHeightMm + tier.paraGapMm;
+  h += estimateLinesForWidth(supportText, tier.bodyFontPt, FULL_W_MM) * tier.lineHeightMm + tier.paraGapMm;
+  h += estimateLinesForWidth(remunText, tier.bodyFontPt, FULL_W_MM) * tier.lineHeightMm + Math.max(1.5, tier.paraGapMm - 0.3);
+  model.agencies.forEach((agency, idx) => {
+    h +=
+      estimateLinesForWidth(`${idx + 1}.  ${agency}`, tier.bodyFontPt, listW) * tier.lineHeightMm +
+      (idx === model.agencies.length - 1 ? tier.listAfterGapMm : Math.min(0.4, tier.listItemGapMm));
+  });
+  h += estimateLinesForWidth(model.closingParagraph, tier.bodyFontPt, FULL_W_MM) * tier.lineHeightMm + tier.closingGapMm;
+  h += tier.signatureDropMm + 3.5; // Regards -> 18-20mm signature gap -> Signatory baseline + descender margin
+  return h;
+}
+
 export function estimateStageAFitResult(
   model: FormattedStageALetterModel,
-  maxBudgetMm = 199.8
+  maxBudgetMm = 197.5
 ): {
   fits: boolean;
   tier: StageAFitTierSpec;
   estimatedHeightMm: number;
 } {
-  // Printable vertical budget below Stage A top ref down to footer buffer
-  const MAX_BUDGET_MM = maxBudgetMm;
-  const FULL_W_MM = 179.52;
-
-  for (const tier of STAGE_A_FIT_TIERS) {
-    const subjText = `${model.subjectPrefix} ${model.subjectRest}`;
-    const proposalText = model.proposalSegments.map((s) => s.text).join('');
-    const schedText = model.scheduleSegments.map((s) => s.text).join('');
-    const supportText = model.supportSegments.map((s) => s.text).join('');
-    const remunText = model.remunerationSegments.map((s) => s.text).join('');
-    const listW = FULL_W_MM - tier.listIndentMm;
-
-    let h = 0;
-    h += tier.refGapMm;
-    h += model.recipientLines.reduce((acc, ln) => acc + estimateLinesForWidth(ln, tier.refFontPt, FULL_W_MM) * 4.6, 0);
-    h += tier.recipGapMm;
-    h += estimateLinesForWidth(subjText, tier.subjFontPt, FULL_W_MM) * 4.6 + tier.subjGapMm;
-    h += estimateLinesForWidth(model.introParagraph, tier.bodyFontPt, FULL_W_MM) * tier.lineHeightMm + tier.paraGapMm;
-    h += estimateLinesForWidth(proposalText, tier.bodyFontPt, FULL_W_MM) * tier.lineHeightMm + tier.paraGapMm;
-    model.smeList.forEach((smeName, idx) => {
-      h +=
-        estimateLinesForWidth(`${idx + 1}.  ${smeName}`, tier.bodyFontPt, listW) * tier.lineHeightMm +
-        (idx === model.smeList.length - 1 ? tier.listAfterGapMm : tier.listItemGapMm);
-    });
-    h += estimateLinesForWidth(schedText, tier.bodyFontPt, FULL_W_MM) * tier.lineHeightMm + tier.paraGapMm;
-    h += estimateLinesForWidth(supportText, tier.bodyFontPt, FULL_W_MM) * tier.lineHeightMm + tier.paraGapMm;
-    h += estimateLinesForWidth(remunText, tier.bodyFontPt, FULL_W_MM) * tier.lineHeightMm + Math.max(2.0, tier.paraGapMm - 0.4);
-    model.agencies.forEach((agency, idx) => {
-      h +=
-        estimateLinesForWidth(`${idx + 1}.  ${agency}`, tier.bodyFontPt, listW) * tier.lineHeightMm +
-        (idx === model.agencies.length - 1 ? tier.listAfterGapMm : Math.min(0.4, tier.listItemGapMm));
-    });
-    h += estimateLinesForWidth(model.closingParagraph, tier.bodyFontPt, FULL_W_MM) * tier.lineHeightMm + tier.closingGapMm;
-    h += tier.signatureDropMm + 3.0; // Regards -> 18-20mm signature gap -> Signatory baseline + descender margin
-
-    if (h <= MAX_BUDGET_MM) {
-      return { fits: true, tier, estimatedHeightMm: h };
-    }
-  }
-
+  const result = runStageABinarySearchFit(
+    (spec) => estimateStageALetterHeightMm(model, spec),
+    maxBudgetMm
+  );
   return {
-    fits: false,
-    tier: STAGE_A_FIT_TIERS[STAGE_A_FIT_TIERS.length - 1],
-    estimatedHeightMm: MAX_BUDGET_MM + 1,
+    fits: result.fits,
+    tier: result.spec,
+    estimatedHeightMm: result.finalYMm,
   };
 }
