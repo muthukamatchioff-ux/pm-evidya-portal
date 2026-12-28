@@ -1051,6 +1051,161 @@ export function buildStageBPdfDocument(
   return doc;
 }
 
+export async function createStageAPdfBlob(
+  params: StageADataInput,
+  sme: StageASmeInput | null | undefined,
+  entry: StageAEntryInput | null | undefined
+): Promise<Blob> {
+  const assets = await loadBrowserLetterheadPdfAssets();
+  const doc = buildStageAPdfDocument(params, sme, entry, assets);
+  return doc.output('blob');
+}
+
+let activeStageAPrintCleanup: (() => void) | null = null;
+
+/**
+ * Prints Stage A Approval Letter using the exact generated A4 PDF Blob in an off-screen iframe.
+ * Reuses the PDF Download engine so Print does not depend on Background Graphics CSS settings,
+ * never triggers an automatic file download, and never revokes the Blob URL prematurely.
+ */
+export async function printStageAPdf(
+  params: StageADataInput,
+  sme: StageASmeInput | null | undefined,
+  entry: StageAEntryInput | null | undefined
+): Promise<void> {
+  if (typeof window === 'undefined' || typeof document === 'undefined') {
+    return;
+  }
+
+  if (activeStageAPrintCleanup) {
+    activeStageAPrintCleanup();
+    activeStageAPrintCleanup = null;
+  }
+
+  const pdfBlob = await createStageAPdfBlob(params, sme, entry);
+  const blobUrl = URL.createObjectURL(pdfBlob);
+
+  const iframe = document.createElement('iframe');
+  iframe.id = 'stage-a-pdf-print-frame';
+  iframe.title = 'Stage A Approval Letter Print';
+  iframe.setAttribute('aria-hidden', 'true');
+  iframe.style.position = 'fixed';
+  iframe.style.left = '-9999px';
+  iframe.style.top = '0';
+  iframe.style.width = '1px';
+  iframe.style.height = '1px';
+  iframe.style.border = '0';
+  iframe.style.opacity = '0';
+  iframe.style.pointerEvents = 'none';
+
+  let cleanedUp = false;
+  let fallbackSafetyTimer: ReturnType<typeof setTimeout> | null = null;
+  let loadFallbackTimer: ReturnType<typeof setTimeout> | null = null;
+
+  const cleanup = () => {
+    if (cleanedUp) return;
+    cleanedUp = true;
+    if (fallbackSafetyTimer) {
+      clearTimeout(fallbackSafetyTimer);
+      fallbackSafetyTimer = null;
+    }
+    if (loadFallbackTimer) {
+      clearTimeout(loadFallbackTimer);
+      loadFallbackTimer = null;
+    }
+    try {
+      window.removeEventListener('afterprint', scheduleAfterPrintCleanup);
+    } catch {
+      // Ignore detach errors
+    }
+    try {
+      iframe.contentWindow?.removeEventListener('afterprint', scheduleAfterPrintCleanup);
+    } catch {
+      // Ignore cross-frame listener detach
+    }
+    if (iframe.parentNode) {
+      iframe.parentNode.removeChild(iframe);
+    }
+    URL.revokeObjectURL(blobUrl);
+    if (activeStageAPrintCleanup === cleanup) {
+      activeStageAPrintCleanup = null;
+    }
+  };
+
+  function scheduleAfterPrintCleanup() {
+    // Give the print spooler a brief buffer after closing the dialog before revoking
+    setTimeout(cleanup, 1000);
+  }
+
+  activeStageAPrintCleanup = cleanup;
+  fallbackSafetyTimer = setTimeout(cleanup, 120000);
+  window.addEventListener('afterprint', scheduleAfterPrintCleanup, { once: true });
+
+  await new Promise<void>((resolve, reject) => {
+    let triggered = false;
+
+    const triggerPrint = () => {
+      if (triggered) return;
+      triggered = true;
+      if (loadFallbackTimer) {
+        clearTimeout(loadFallbackTimer);
+        loadFallbackTimer = null;
+      }
+
+      setTimeout(() => {
+        try {
+          const frameWin = iframe.contentWindow;
+          if (frameWin && typeof frameWin.print === 'function') {
+            try {
+              frameWin.addEventListener('afterprint', scheduleAfterPrintCleanup, { once: true });
+            } catch {
+              // Ignore if PDF viewer document disallows listener
+            }
+            frameWin.focus();
+            frameWin.print();
+            resolve();
+            return;
+          }
+        } catch {
+          // Fall through to popup fallback if iframe PDF print is blocked
+        }
+
+        try {
+          const popup = window.open(blobUrl, '_blank', 'noopener');
+          if (popup) {
+            popup.focus();
+            popup.addEventListener?.('load', () => {
+              try {
+                popup.print();
+              } catch {
+                // User can still print directly from opened PDF tab
+              }
+            });
+            resolve();
+            return;
+          }
+        } catch {
+          // Ignore popup block error below
+        }
+
+        cleanup();
+        reject(new Error('Unable to open print preview for Stage A Approval Letter.'));
+      }, 150);
+    };
+
+    iframe.onload = triggerPrint;
+    iframe.onerror = () => {
+      cleanup();
+      reject(new Error('Failed to load Stage A Approval Letter PDF for printing.'));
+    };
+
+    // Fallback in case a browser PDF plugin suppresses iframe onload
+    loadFallbackTimer = setTimeout(triggerPrint, 2500);
+    iframe.src = blobUrl;
+    document.body.appendChild(iframe);
+  });
+}
+
 export async function downloadStageAPdf(
   params: StageADataInput,
   sme: StageASmeInput | null | undefined,

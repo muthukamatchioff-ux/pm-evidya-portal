@@ -702,6 +702,15 @@
   .a4Page, .a4Page :global(*) {
     visibility: visible !important;
   }
+  .stageADocPage :global(header),
+  .stageADocPage header {
+    display: block !important;
+    visibility: visible !important;
+    height: auto !important;
+    max-height: none !important;
+    overflow: visible !important;
+    margin-bottom: 14px !important;
+  }
   .officialDocPage {
     position: absolute !important;
     left: 0 !important;

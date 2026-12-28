@@ -1058,11 +1058,34 @@ export default function DeputationClient({
     }
   };
 
-  const handlePrintPreview = () => {
-    if (activeStage === 'STAGE_A' && stageAFitOverflow) {
-      showToast(STAGE_A_OVERFLOW_MESSAGE, 'error');
+  const handlePrintPreview = async () => {
+    if (activeStage === 'STAGE_A') {
+      if (stageAFitOverflow) {
+        showToast(STAGE_A_OVERFLOW_MESSAGE, 'error');
+        return;
+      }
+      setIsGenerating(true);
+      try {
+        const { printStageAPdf } = await import('@/lib/officialLetterheadPdf');
+        await printStageAPdf(
+          activeStageAContext.params,
+          activeStageAContext.sme,
+          activeStageAContext.entry
+        );
+      } catch (error) {
+        console.error('Error printing Stage A Approval Letter:', error);
+        if (error instanceof StageAValidationError) {
+          setStageAFitOverflow(true);
+          showToast(error.message, 'error');
+        } else {
+          showToast('Failed to open Stage A print preview. Please try again.', 'error');
+        }
+      } finally {
+        setIsGenerating(false);
+      }
       return;
     }
+
     if (typeof window !== 'undefined' && typeof window.print === 'function') {
       window.print();
     }

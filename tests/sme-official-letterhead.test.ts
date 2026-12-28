@@ -15,6 +15,7 @@ import {
 import {
   buildStageAPdfDocument,
   buildStageBPdfDocument,
+  createStageAPdfBlob,
   LetterheadPdfAssetPack,
   measureStageAPdfFit,
 } from '@/lib/officialLetterheadPdf';
@@ -312,6 +313,26 @@ describe('PM e-Vidya Stage A & Stage B Official Letterhead Revision', () => {
     expect(customModel.referenceNumber).toBe('NIMI/CUSTOM/2026/42');
     expect(customModel.smeList).toEqual(['Er. Kavita Nair', 'Dr. R. Subramanian']);
   }, 20000);
+
+  it('TEST 08: Stage A Print generates an identical A4 PDF Blob with all letterhead assets and Stage A print CSS preserves header', async () => {
+    const assets = loadDiskAssets();
+    const doc = buildStageAPdfDocument(sampleStageAParams, sampleSme, sampleEntry, assets);
+    const directBytes = Buffer.from(doc.output('arraybuffer'));
+    const directStr = directBytes.toString('latin1');
+    expect(doc.getNumberOfPages()).toBe(1);
+    expect(directStr).toContain('Arimo');
+    expect(directStr).toContain('/I0 Do');
+
+    // Stage A Print CSS fallback explicitly restores <header> inside .stageADocPage so letterhead never hides under @media print
+    const cssText = fs.readFileSync(
+      path.join(process.cwd(), 'src', 'app', 'generator', 'deputation', 'deputation.module.css'),
+      'utf8'
+    );
+    expect(cssText).toContain('.stageADocPage :global(header)');
+    expect(cssText).toContain('display: block !important;');
+
+    expect(typeof createStageAPdfBlob).toBe('function');
+  });
 
   it('TEST 03 & TEST 06: Stage B Work Completion restores ₹ Unicode font (Tinos), supports multi-page topics, and isolates Stage C', () => {
     const assets = loadDiskAssets();

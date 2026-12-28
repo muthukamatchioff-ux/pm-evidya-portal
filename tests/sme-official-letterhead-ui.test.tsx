@@ -12,6 +12,7 @@ const mockPush = jest.fn();
 const mockRefresh = jest.fn();
 const mockSaveCommunicationsStage = jest.fn();
 const mockDownloadStageAPdf = jest.fn(async (...args: unknown[]) => { void args; });
+const mockPrintStageAPdf = jest.fn(async (...args: unknown[]) => { void args; });
 const mockDownloadStageBPdf = jest.fn(async (...args: unknown[]) => { void args; });
 const mockDownloadStageADocx = jest.fn(async (...args: unknown[]) => { void args; });
 const mockExportWord = jest.fn();
@@ -41,6 +42,7 @@ jest.mock('@/app/generator/deputation/actions', () => ({
 jest.mock('@/lib/officialLetterheadPdf', () => ({
   __esModule: true,
   downloadStageAPdf: (...args: unknown[]) => mockDownloadStageAPdf(...args),
+  printStageAPdf: (...args: unknown[]) => mockPrintStageAPdf(...args),
   downloadStageBPdf: (...args: unknown[]) => mockDownloadStageBPdf(...args),
 }));
 
@@ -150,10 +152,20 @@ describe('PM e-Vidya Stage A & Stage B UI Preview, Download, Print & Save Integr
     expect(document.body.textContent || '').toContain('Solar Technician Electrical Trade');
     expect(document.body.textContent || '').toContain('for the trade Solar Technician Electrical - Reg.');
 
-    // Stage A Print, PDF, OOXML DOCX, Save (Admin does NOT see Viewer Temporary button)
+    // Stage A Print reuses printStageAPdf (no auto-download), PDF, OOXML DOCX, Save
     expect(screen.queryByRole('button', { name: /\+ Generate Temporary Approval Letter/i })).toBeNull();
     fireEvent.click(screen.getByRole('button', { name: /Print/i }));
-    expect(window.print).toHaveBeenCalledTimes(1);
+    await waitFor(() =>
+      expect(mockPrintStageAPdf).toHaveBeenCalledWith(
+        expect.objectContaining({
+          refNoPrefix: 'NIMI/MS/T-11022/MM/',
+          tradeOverride: 'Solar Technician Electrical',
+        }),
+        expect.anything(),
+        expect.anything()
+      )
+    );
+    expect(mockDownloadStageAPdf).not.toHaveBeenCalled();
 
     fireEvent.click(screen.getByRole('button', { name: /Download PDF/i }));
     await waitFor(() => expect(mockDownloadStageAPdf).toHaveBeenCalledTimes(1));
@@ -188,6 +200,8 @@ describe('PM e-Vidya Stage A & Stage B UI Preview, Download, Print & Save Integr
 
     fireEvent.click(screen.getByRole('button', { name: /Download PDF/i }));
     await waitFor(() => expect(mockDownloadStageBPdf).toHaveBeenCalledTimes(1));
+    fireEvent.click(screen.getByRole('button', { name: /Print/i }));
+    expect(window.print).toHaveBeenCalledTimes(1);
 
     // Switch to Stage C -> does NOT render OfficialHeader or OfficialFooter (strict Stage A/B scope)
     fireEvent.click(screen.getByRole('button', { name: /STAGE C: SME Remuneration/i }));
@@ -251,8 +265,20 @@ describe('PM e-Vidya Stage A & Stage B UI Preview, Download, Print & Save Integr
     expect(bodyText).toContain('Digital Pedagogy & Curriculum Standards');
     expect(bodyText).toContain('Joint Director / HOO');
 
-    // Preview, Download PDF & Word (.docx) with Approval_Letter_<SME_Name>_<Date>.* filenames
+    // Preview, Print (reuses printStageAPdf cleanly), Download PDF & Word (.docx) with Approval_Letter_<SME_Name>_<Date>.* filenames
     fireEvent.click(screen.getByRole('button', { name: /Preview Approval Letter/i }));
+    fireEvent.click(screen.getByRole('button', { name: /Print/i }));
+    await waitFor(() =>
+      expect(mockPrintStageAPdf).toHaveBeenCalledWith(
+        expect.objectContaining({
+          referenceNumberOverride: 'NIMI/MS/T-11022/MM/2026/TEMP-01',
+          tradeOverride: 'Digital Pedagogy & Curriculum Standards',
+        }),
+        expect.anything(),
+        expect.anything()
+      )
+    );
+    expect(mockDownloadStageAPdf).not.toHaveBeenCalled();
     fireEvent.click(screen.getByRole('button', { name: /Download PDF/i }));
     await waitFor(() =>
       expect(mockDownloadStageAPdf).toHaveBeenCalledWith(
